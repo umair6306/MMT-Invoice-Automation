@@ -1,0 +1,638 @@
+// ============================================================================
+// MMT Invoice Automation - SpiceJet parser
+// ----------------------------------------------------------------------------
+// Portfolio copy: the Drive folder ID and spreadsheet ID below are placeholders.
+// Replace them with your own
+// ============================================================================
+
+const SPICEJET_CONFIG = {
+  FOLDER_ID:       'PASTE_INVOICE_FOLDER_ID',
+  SPREADSHEET_ID:  'PASTE_INVOICE_TRACKER_SPREADSHEET_ID',
+  DATA_SHEET_NAME: 'SpiceJet',
+  LOG_SHEET_NAME:  'ProcessedLog3',
+
+  REPROCESS_ALREADY_LOGGED: false   // ⚠ Changed to false so duplicate skip works
+};
+
+const SPICEJET_SERVICE_TYPES = [
+  { display: 'Transport of passenger by air', regex: /transport\s+of\s+passenger\s+by\s+air/i, passThrough: false },
+  { display: 'Meal',                          regex: /\bmeal\b/i,                              passThrough: false },
+  { display: 'Airport and other charges',     regex: /airport\s+and\s+other\s+charges/i,       passThrough: true  },
+  { display: 'Excess Baggage',                regex: /excess\s+baggage/i,                      passThrough: false },
+  { display: 'Seat Charges',                  regex: /seat\s+charges/i,                        passThrough: false },
+  { display: 'Convenience Fee',               regex: /convenience\s+fee/i,                     passThrough: false },
+  { display: 'Cancellation Charges',          regex: /cancellation\s+charges/i,                passThrough: false }
+];
+
+function SPICEJET_RUN() {
+  Logger.log('🚀 SPICEJET FINAL v9 RUNNING');
+
+  const CFG = SPICEJET_CONFIG;
+
+  /* ---------------- HELPERS ---------------- */
+
+  function normalizeFlat(text) {
+    return String(text || '')
+      .replace(/\u00A0/g, ' ')
+      .replace(/[：﹕]/g, ':')
+      .replace(/[\u00AD\u2010\u2011\u2012\u2013\u2014\u2015\u2212‐‑‒–—―−]/g, '-')
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function num(str) {
+    if (str === null || str === undefined || str === '' || str === '-') return 0;
+    const n = parseFloat(String(str).replace(/,/g, '').replace(/[^0-9.\-]/g, ''));
+    return isNaN(n) ? 0 : n;
+  }
+
+  function rex(text, regex) {
+    if (!text) return '';
+    const m = String(text).match(regex);
+    return m && m[1] ? m[1].trim() : '';
+  }
+
+  function gstStateName(code) {
+    const map = {
+      '1':'JAMMU AND KASHMIR','2':'HIMACHAL PRADESH','3':'PUNJAB','4':'CHANDIGARH',
+      '5':'UTTARAKHAND','6':'HARYANA','7':'DELHI','8':'RAJASTHAN','9':'UTTAR PRADESH',
+      '10':'BIHAR','11':'SIKKIM','12':'ARUNACHAL PRADESH','13':'NAGALAND','14':'MANIPUR',
+      '15':'MIZORAM','16':'TRIPURA','17':'MEGHALAYA','18':'ASSAM','19':'WEST BENGAL',
+      '20':'JHARKHAND','21':'ODISHA','22':'CHHATTISGARH','23':'MADHYA PRADESH',
+      '24':'GUJARAT','26':'DADRA AND NAGAR HAVELI AND DAMAN AND DIU','27':'MAHARASHTRA',
+      '29':'KARNATAKA','30':'GOA','31':'LAKSHADWEEP','32':'KERALA','33':'TAMIL NADU',
+      '34':'PUDUCHERRY','35':'ANDAMAN AND NICOBAR ISLANDS','36':'TELANGANA',
+      '37':'ANDHRA PRADESH','38':'LADAKH'
+    };
+    return map[String(parseInt(code, 10))] || '';
+  }
+
+  function placeOfSupply(fullText) {
+    const clean = normalizeFlat(fullText);
+
+    let m = clean.match(
+      /Place\s+of\s+Supply\s*:?\s*([A-Za-z][A-Za-z\s&.\-]{2,60}?)(?=\s+(?:State\s+Code|Currency|S\.?\s*No|GSTIN|Email|Sector|Passenger|PNR)\b)/i
+    );
+
+    if (m && m[1]) {
+      let pos = m[1].replace(/\s+/g, ' ').trim().toUpperCase();
+      pos = pos.replace(/\s+(STATE\s+CODE|CURRENCY|SECTOR).*$/i, '').trim();
+      if (pos.length > 2) return pos;
+    }
+
+    const stateCode = rex(clean, /State\s+Code\s*:?\s*(\d{1,2})/i);
+    if (stateCode) {
+      const mapped = gstStateName(stateCode);
+      if (mapped) return mapped;
+    }
+
+    m = clean.match(/Place\s+of\s+Supply\s*:?\s*([A-Za-z][A-Za-z\s&.\-]{2,40})/i);
+    if (m && m[1]) {
+      let pos = m[1].replace(/\s+/g, ' ').trim().toUpperCase();
+      pos = pos.replace(/\s+(STATE\s+CODE|CURRENCY|SECTOR).*$/i, '').trim();
+      return pos;
+    }
+
+    return '';
+  }
+
+  function invoiceType(fullText) {
+    const clean = normalizeFlat(fullText);
+    const top = clean.substring(0, 1000);
+
+    const patterns = [
+      { r: /Credit\s+Note/i,           v: 'Credit Note' },
+      { r: /Debit\s+Note/i,            v: 'Debit Note' },
+      { r: /Proforma\s+Invoice/i,      v: 'Proforma Invoice' },
+      { r: /Revised\s+Tax\s+Invoice/i, v: 'Revised Tax Invoice' },
+      { r: /Tax\s+Invoice/i,           v: 'Tax Invoice' },
+      { r: /Bill\s+of\s+Supply/i,      v: 'Bill of Supply' },
+      { r: /Invoice/i,                 v: 'Invoice' }
+    ];
+
+    for (const p of patterns) if (p.r.test(top)) return p.v;
+    for (const p of patterns) if (p.r.test(clean)) return p.v;
+
+    return 'Other';
+  }
+
+  function invoiceDate(rawText) {
+    if (!rawText) return '';
+
+    const clean = normalizeFlat(rawText);
+    Logger.log('   🗓 Searching for Invoice Date in normalized text (length: ' + clean.length + ')');
+
+    const labelRegex = /(?:Invoice|lnvoice|Inv)\s*Date/i;
+    const labelMatch = clean.match(labelRegex);
+
+    if (!labelMatch) {
+      Logger.log('   ⚠ Label "Invoice Date" NOT found');
+      return tryFallbackDate(clean);
+    }
+
+    const labelPos = labelMatch.index + labelMatch[0].length;
+    Logger.log('   ✓ Label found at position ' + labelMatch.index);
+
+    const afterLabel = clean.substring(labelPos, Math.min(clean.length, labelPos + 200));
+    Logger.log('   📋 Text after label: "' + afterLabel + '"');
+
+    const extractedDate = extractDateFromString(afterLabel);
+    if (extractedDate) {
+      Logger.log('   ✅ Bill Date extracted: ' + extractedDate);
+      return extractedDate;
+    }
+
+    Logger.log('   ⚠ Could not extract date after label, trying fallback');
+    return tryFallbackDate(clean);
+  }
+
+  function extractDateFromString(str) {
+    if (!str) return '';
+
+    const monthPattern = /(\d{1,2})[\s\-\/\.]+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec|January|February|March|April|June|July|August|September|October|November|December)[\s\-\/\.]+(\d{2,4})/i;
+    let m = str.match(monthPattern);
+    if (m) {
+      const day = m[1].padStart(2, '0');
+      const mon = m[2].substring(0, 3);
+      const monCap = mon.charAt(0).toUpperCase() + mon.substring(1).toLowerCase();
+      let yr = m[3];
+      if (yr.length === 2) yr = '20' + yr;
+      const result = day + '-' + monCap + '-' + yr;
+      Logger.log('   🎯 Matched DD-Mon-YYYY: "' + m[0] + '" → ' + result);
+      return result;
+    }
+
+    const numericPattern = /(\d{1,2})[\-\/\.](\d{1,2})[\-\/\.](\d{2,4})/;
+    m = str.match(numericPattern);
+    if (m) {
+      const day = m[1].padStart(2, '0');
+      const mm = m[2].padStart(2, '0');
+      let yr = m[3];
+      if (yr.length === 2) yr = '20' + yr;
+      const result = day + '-' + mm + '-' + yr;
+      Logger.log('   🎯 Matched DD-MM-YYYY: "' + m[0] + '" → ' + result);
+      return result;
+    }
+
+    return '';
+  }
+
+  function tryFallbackDate(clean) {
+    Logger.log('   🔄 Fallback: searching entire document for DD-Mon-YYYY');
+    const monthPattern = /\b(\d{1,2})[\s\-\/\.]+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[\s\-\/\.]+(\d{4})\b/i;
+    const m = clean.match(monthPattern);
+    if (m) {
+      const day = m[1].padStart(2, '0');
+      const mon = m[2].substring(0, 3);
+      const monCap = mon.charAt(0).toUpperCase() + mon.substring(1).toLowerCase();
+      const result = day + '-' + monCap + '-' + m[3];
+      Logger.log('   ✅ Fallback matched: ' + result);
+      return result;
+    }
+    Logger.log('   ❌ Bill Date NOT FOUND');
+    return '';
+  }
+
+  function customerName(fullText) {
+    const clean = normalizeFlat(fullText);
+
+    let m = clean.match(
+      /(?:GSTN|GSTIN)\s+Registered\s+Customer\s+Name\s*:?\s*([\s\S]+?)(?=\s+(?:Email\s+of\s+Registered\s+Customer|Sector|Place\s+of\s+Supply|State\s+Code|Currency|S\.?\s*No|Description\s+of\s+Services)\b)/i
+    );
+
+    if (!m) {
+      m = clean.match(/(?:GSTN|GSTIN)\s+Registered\s+Customer\s+Name\s*:?\s*([^\r\n]+)/i);
+    }
+
+    if (!m || !m[1]) return '';
+
+    let name = m[1].replace(/\s+/g, ' ').trim();
+    name = name.replace(
+      /\s+(Email\s+of\s+Registered\s+Customer|Sector|Place\s+of\s+Supply|State\s+Code|Currency|S\.?\s*No).*$/i,
+      ''
+    ).trim();
+
+    return name.replace(/^[:\-\s]+/, '').trim();
+  }
+
+  /* ---------------- BILL NUMBER EXTRACTION (NEW) ---------------- */
+
+  function extractBillNumber(cleanText) {
+    // In Credit Note PDFs, the layout when flattened becomes:
+    // "Original Invoice No:12726/0000713095 ... Invoice No: 32726/0000207572 Original Invoice Date:..."
+    // We want to capture the NEW Invoice No (32726/0000207572), NOT the Original Invoice No,
+    // and we must stop before the word "Original" (from "Original Invoice Date")
+
+    // STRATEGY 1: Strict pattern using negative lookbehind
+    // Match "Invoice No" that is NOT preceded by "Original "
+    // Capture only the invoice number pattern (digits/slash/hyphen) and stop at whitespace
+    try {
+      const strictMatch = cleanText.match(
+        /(?<!Original\s)Invoice\s*No\.?\s*:?\s*([0-9]+\/[0-9]+|[A-Z0-9\/\-]+?)(?=\s|$)/i
+      );
+      if (strictMatch && strictMatch[1]) {
+        let billNum = strictMatch[1].replace(/\s+/g, '').replace(/Original$/i, '');
+        if (billNum) return billNum;
+      }
+    } catch (e) {
+      // Some older regex engines don't support lookbehind — fall through to strategy 2
+    }
+
+    // STRATEGY 2: Old logic but stop at "Original" (from "Original Invoice Date")
+    let billRaw =
+      rex(cleanText, /Invoice\s*No\.?\s*:?\s*([A-Z0-9\/\-\s]+?)(?=\s+Original|\s+Invoice\s*Date|\s+Bill\s+to|\s*$)/i) ||
+      rex(cleanText, /Invoice\s*No\.?\s*:?\s*([A-Z0-9\/\-]+)/i);
+
+    let billNumber = billRaw ? billRaw.replace(/\s+/g, '').replace(/Original$/i, '') : '';
+    return billNumber;
+  }
+
+  /* ---------------- TABLE PARSER ---------------- */
+
+  function parseRows(fullText) {
+    Logger.log('   🔧 SPICEJET PARSER v9 ACTIVE');
+
+    const rows = [];
+    let flat = normalizeFlat(fullText);
+
+    flat = flat.replace(/(\.\d{2})(?=\d)/g, '$1 ')
+               .replace(/(\b99\d{4})(?=[\d,])/g, '$1 ');
+
+    const tableStartMatch =
+      flat.match(/S\.?\s*No\s+Description\s+of\s+Services/i) ||
+      flat.match(/Description\s+of\s+Services/i);
+
+    const tableEndMatch =
+      flat.match(/Total\s+Invoice\s+Value\s+inclusive\s+of\s+Taxes/i) ||
+      flat.match(/\bTotal\s+GST\b/i) ||
+      flat.match(/Whether\s+Reverse\s+charge/i);
+
+    const tblStart = tableStartMatch ? tableStartMatch.index : 0;
+    const tblEnd = tableEndMatch && tableEndMatch.index > tblStart
+      ? tableEndMatch.index
+      : flat.length;
+
+    const tableText = flat.substring(tblStart, tblEnd);
+    Logger.log('   🔍 Table text: ' + tableText);
+
+    const descPairs = [];
+
+    SPICEJET_SERVICE_TYPES.forEach(svc => {
+      const m = tableText.match(svc.regex);
+      if (m) {
+        descPairs.push({
+          display: svc.display,
+          regex: svc.regex,
+          passThrough: svc.passThrough,
+          pos: m.index
+        });
+      }
+    });
+
+    descPairs.sort((a, b) => a.pos - b.pos);
+    Logger.log('   🔍 Services found: ' + descPairs.map(d => d.display).join(' , '));
+
+    if (descPairs.length === 0) return rows;
+
+    function parseServiceSegment(segment) {
+      segment = normalizeFlat(segment);
+      segment = segment.replace(
+        /\s+(?:Total\s+Invoice\s+Value|Total\s+GST|Whether\s+Reverse\s+charge).*$/i, ' '
+      );
+
+      const sacM = segment.match(/\b(99\d{4})\b/);
+      if (!sacM) return null;
+
+      const sacCode = sacM[1];
+      let afterSac = segment.substring(sacM.index + sacM[0].length);
+      afterSac = afterSac.replace(/(\.\d{2})(?=\d)/g, '$1 ');
+
+      const rateMatches = afterSac.match(/\d+(?:\.\d+)?\s*%/g) || [];
+      const rates = rateMatches.map(r => r.replace(/\s+/g, ''));
+
+      const afterNoRates = afterSac.replace(/\d+(?:\.\d+)?\s*%/g, ' ');
+      const amountMatches = afterNoRates.match(/[\d,]+\.\d{2}/g) || [];
+      if (amountMatches.length === 0) return null;
+
+      let gstFormat = 'NONE';
+      let gstAmountCount = 0;
+
+      if (rates.length >= 2) {
+        gstFormat = 'CGST_SGST';
+        gstAmountCount = 2;
+      } else if (rates.length === 1) {
+        gstFormat = 'IGST';
+        gstAmountCount = 1;
+      }
+
+      const gstAmountRaws = gstAmountCount > 0 ? amountMatches.slice(-gstAmountCount) : [];
+      const valueAmounts = gstAmountCount > 0
+        ? amountMatches.slice(0, amountMatches.length - gstAmountCount)
+        : amountMatches.slice();
+
+      if (valueAmounts.length === 0) return null;
+
+      let taxableRaw = '0.00', nonTaxableRaw = '0.00', totalRaw = '0.00';
+
+      if (valueAmounts.length >= 3) {
+        taxableRaw = valueAmounts[0];
+        nonTaxableRaw = valueAmounts[1];
+        totalRaw = valueAmounts[2];
+      } else if (valueAmounts.length === 2) {
+        taxableRaw = valueAmounts[0];
+        totalRaw = valueAmounts[1];
+      } else {
+        taxableRaw = valueAmounts[0];
+        totalRaw = valueAmounts[0];
+      }
+
+      return {
+        sacCode, taxableRaw, nonTaxableRaw, totalRaw, gstFormat,
+        rate1Raw: rates[0] || '',
+        amt1Raw: gstAmountRaws[0] || '',
+        rate2Raw: rates[1] || '',
+        amt2Raw: gstAmountRaws[1] || ''
+      };
+    }
+
+    for (let i = 0; i < descPairs.length; i++) {
+      const d = descPairs[i];
+      const segmentEnd = i + 1 < descPairs.length ? descPairs[i + 1].pos : tableText.length;
+      const segment = tableText.substring(d.pos, segmentEnd);
+      const rd = parseServiceSegment(segment);
+
+      if (!rd || !rd.sacCode) {
+        Logger.log('   ⚠ Skipped: ' + d.display);
+        continue;
+      }
+
+      const taxableVal = num(rd.taxableRaw);
+      const nonTaxableVal = num(rd.nonTaxableRaw);
+      const totalVal = num(rd.totalRaw);
+
+      let isTaxable = false, gstAmt = 0, gstRate = 0;
+
+      if (d.passThrough) {
+        isTaxable = false;
+      } else if (rd.gstFormat === 'CGST_SGST') {
+        isTaxable = true;
+        const cgstRate = num(rd.rate1Raw), cgstAmt = num(rd.amt1Raw);
+        const sgstRate = num(rd.rate2Raw), sgstAmt = num(rd.amt2Raw);
+        gstRate = +(cgstRate + sgstRate).toFixed(2);
+        gstAmt = +(cgstAmt + sgstAmt).toFixed(2);
+      } else if (rd.gstFormat === 'IGST') {
+        isTaxable = true;
+        gstRate = num(rd.rate1Raw);
+        gstAmt = num(rd.amt1Raw);
+      }
+
+      const baseForRate = taxableVal > 0 ? taxableVal : totalVal;
+      if (gstRate === 0 && gstAmt > 0 && baseForRate > 0) {
+        gstRate = Math.round((gstAmt / baseForRate) * 10000) / 100;
+        if (gstRate > 30) gstRate = 0;
+      }
+
+      const baseExcludingTax = totalVal > 0 ? totalVal : taxableVal;
+      const totalIncludingTax = isTaxable
+        ? (baseExcludingTax + gstAmt).toFixed(2)
+        : baseExcludingTax.toFixed(2);
+
+      const amountExcludingGST = (taxableVal > 0 ? taxableVal : baseExcludingTax).toFixed(2);
+      const nonTaxableValue = nonTaxableVal.toFixed(2);
+
+      rows.push({
+        description: d.display,
+        sacCode: rd.sacCode,
+        taxableNonTaxable: isTaxable ? 'Taxable' : 'Non-Taxable',
+        amountExcludingGST, nonTaxableValue,
+        gstAmount: gstAmt.toFixed(2),
+        totalIncludingTax,
+        gstRate: gstRate > 0 ? gstRate.toFixed(2) + '%' : '0.00%'
+      });
+
+      Logger.log('   ▶ ' + d.display + ' | SAC:' + rd.sacCode +
+                 ' | ' + (isTaxable ? 'Taxable' : 'Non-Taxable') +
+                 ' | Excl:' + amountExcludingGST +
+                 ' | NonTax:' + nonTaxableValue +
+                 ' | GST:' + gstAmt.toFixed(2) + ' | Rate:' + gstRate + '%' +
+                 ' | Total:' + totalIncludingTax);
+    }
+
+    return rows;
+  }
+
+  /* ---------------- PDF EXTRACTION ---------------- */
+
+  function extract(file) {
+    let tempDoc;
+
+    try {
+      tempDoc = Drive.Files.insert(
+        { title: 'TEMP_' + file.getName(), mimeType: 'application/vnd.google-apps.document' },
+        file.getBlob()
+      );
+    } catch (e) {
+      throw new Error('Conversion failed: ' + e.message);
+    }
+
+    try {
+      const fullText = DocumentApp.openById(tempDoc.id).getBody().getText();
+      const cleanText = normalizeFlat(fullText);
+      const fileName = file.getName();
+
+      const r = {};
+      r.vendorName = 'SPICEJET LIMITED';
+
+      r.vendorGSTN =
+        rex(cleanText, /GSTIN\s+of\s+SpiceJet\s+Limited\s*:?\s*([A-Z0-9]{15})/i) ||
+        rex(cleanText, /GSTIN\s*:?\s*([A-Z0-9]{15})/i);
+
+      r.customerGSTN =
+        rex(cleanText, /GSTIN\s*\/\s*UIN\s+of\s+Customer\s*:?\s*([A-Z0-9]{15})/i) ||
+        rex(cleanText, /GSTIN\s+of\s+Customer\s*:?\s*([A-Z0-9]{15})/i);
+
+      // 🆕 UPDATED: Use dedicated function to correctly handle Credit Note layout
+      r.billNumber = extractBillNumber(cleanText);
+
+      r.billDate = invoiceDate(fullText);
+
+      r.placeOfSupply = placeOfSupply(cleanText);
+      r.bookingId = fileName.split('_')[0] || fileName.replace(/\.pdf$/i, '');
+      r.invoiceType = invoiceType(cleanText);
+      r.gstinCustomerName = customerName(cleanText);
+      r.serviceRows = parseRows(fullText);
+
+      Logger.log('   ✔ v9 | Bill#:' + r.billNumber + ' | Date:' + r.billDate +
+                 ' | PoS:' + r.placeOfSupply + ' | Rows:' + r.serviceRows.length);
+
+      return r;
+    } finally {
+      try { DriveApp.getFileById(tempDoc.id).setTrashed(true); } catch (e) {}
+    }
+  }
+
+  /* ---------------- MAIN LOOP ---------------- */
+
+  const folder = DriveApp.getFolderById(CFG.FOLDER_ID);
+  const ss = SpreadsheetApp.openById(CFG.SPREADSHEET_ID);
+  const dataSheet = ss.getSheetByName(CFG.DATA_SHEET_NAME);
+  if (!dataSheet) throw new Error('Sheet "' + CFG.DATA_SHEET_NAME + '" not found.');
+
+  let logSheet = ss.getSheetByName(CFG.LOG_SHEET_NAME);
+  if (!logSheet) {
+    logSheet = ss.insertSheet(CFG.LOG_SHEET_NAME);
+    logSheet.appendRow(['File ID', 'File Name', 'Processed On']);
+  }
+
+  /* ── DUPLICATE DETECTION (File ID + File Name) ─────────────────── */
+  const lastRow = logSheet.getLastRow();
+  const logData = lastRow > 1
+    ? logSheet.getRange(2, 1, lastRow - 1, 2).getValues()
+    : [];
+
+  const processedIds   = new Set();
+  const processedNames = new Set();
+
+  logData.forEach(row => {
+    const fileId   = String(row[0]).trim();
+    const fileName = String(row[1]).trim();
+    const isError     = fileName.indexOf('ERROR')     !== -1;
+    const isNoData    = fileName.indexOf('NO_DATA')   !== -1;
+    const isDuplicate = fileName.indexOf('DUPLICATE') !== -1;
+
+    if (fileId && !isError && !isNoData && !isDuplicate) {
+      processedIds.add(fileId);
+    }
+    if (fileName && !isError && !isNoData && !isDuplicate) {
+      processedNames.add(fileName.toLowerCase().trim());
+    }
+  });
+
+  Logger.log('📋 Already processed — IDs: ' + processedIds.size +
+             ' | Unique Names: ' + processedNames.size);
+
+  const files = folder.getFilesByType(MimeType.PDF);
+  let s = 0, f = 0, sk = 0;
+
+  while (files.hasNext()) {
+    const file         = files.next();
+    const fileId       = file.getId();
+    const fileName     = file.getName();
+    const fileNameNorm = fileName.toLowerCase().trim();
+
+    /* ── SKIP CHECK ───────────────────────────────────────────────
+       Skip if File ID already in log  →  same file processed before
+       Skip if File Name already in log →  duplicate copy of same PDF
+       (Only if REPROCESS_ALREADY_LOGGED is false)
+    ─────────────────────────────────────────────────────────────── */
+    if (!CFG.REPROCESS_ALREADY_LOGGED) {
+      if (processedIds.has(fileId)) {
+        Logger.log('⏭ [ID-DUPLICATE]   Skipping (same File ID): ' + fileName);
+        sk++;
+        continue;
+      }
+
+      if (processedNames.has(fileNameNorm)) {
+        Logger.log('⏭ [NAME-DUPLICATE] Skipping (same File Name): ' + fileName);
+        logSheet.appendRow([fileId, 'DUPLICATE: ' + fileName, new Date()]);
+        sk++;
+        continue;
+      }
+    }
+
+    Logger.log('📄 ' + fileName);
+
+    try {
+      const data = extract(file);
+
+      if (!data || data.serviceRows.length === 0) {
+        logSheet.appendRow([fileId, 'NO_DATA: ' + fileName, new Date()]);
+        f++;
+        continue;
+      }
+
+      // 🆕 Build clickable PDF link (shows filename, opens PDF on click)
+      const pdfLink = '=HYPERLINK("' + file.getUrl() + '","' + fileName.replace(/"/g, '""') + '")';
+
+      const out = data.serviceRows.map(svc => [
+        new Date(),
+        svc.taxableNonTaxable,
+        data.vendorName,
+        data.vendorGSTN,
+        data.customerGSTN,
+        data.billNumber,
+        svc.description,
+        svc.amountExcludingGST,
+        svc.nonTaxableValue,
+        svc.gstAmount,
+        svc.totalIncludingTax,
+        data.billDate,
+        svc.sacCode,
+        svc.gstRate,
+        data.placeOfSupply,
+        data.bookingId,
+        data.invoiceType,
+        data.gstinCustomerName,
+        pdfLink
+      ]);
+
+      const startRow = dataSheet.getLastRow() + 1;
+
+      dataSheet.getRange(startRow, 6,  out.length, 1).setNumberFormat('@');
+      dataSheet.getRange(startRow, 12, out.length, 1).setNumberFormat('@');
+
+      dataSheet.getRange(startRow, 1, out.length, out[0].length).setValues(out);
+
+      logSheet.appendRow([fileId, fileName, new Date()]);
+
+      // Update in-memory sets so later duplicates in the SAME run are caught
+      processedIds.add(fileId);
+      processedNames.add(fileNameNorm);
+
+      s++;
+      Logger.log('   ✅ ' + out.length + ' rows added');
+
+    } catch (e) {
+      Logger.log('❌ ' + e.message);
+      logSheet.appendRow([fileId, 'ERROR: ' + e.message, new Date()]);
+      f++;
+    }
+
+    Utilities.sleep(1000);
+  }
+
+  Logger.log('🏁 ✅' + s + ' ⏭' + sk + ' ❌' + f);
+}
+
+
+/* ============ UTILITIES ============ */
+
+function SPICEJET_DEBUG_DUMP() {
+  const folder = DriveApp.getFolderById(SPICEJET_CONFIG.FOLDER_ID);
+  const files = folder.getFilesByType(MimeType.PDF);
+  while (files.hasNext()) {
+    const file = files.next();
+    Logger.log('═══ ' + file.getName() + ' ═══');
+    const tempDoc = Drive.Files.insert(
+      { title: 'DEBUG_' + file.getName(), mimeType: 'application/vnd.google-apps.document' },
+      file.getBlob()
+    );
+    Logger.log(DocumentApp.openById(tempDoc.id).getBody().getText());
+    DriveApp.getFileById(tempDoc.id).setTrashed(true);
+  }
+}
+
+function SPICEJET_CLEAR_LOG() {
+  const ss = SpreadsheetApp.openById(SPICEJET_CONFIG.SPREADSHEET_ID);
+  const sh = ss.getSheetByName(SPICEJET_CONFIG.LOG_SHEET_NAME);
+  if (sh && sh.getLastRow() > 1) sh.getRange(2, 1, sh.getLastRow() - 1, 3).clearContent();
+  Logger.log('✅ SpiceJet log cleared');
+}
+
+function SPICEJET_CLEAR_DATA() {
+  const ss = SpreadsheetApp.openById(SPICEJET_CONFIG.SPREADSHEET_ID);
+  const sh = ss.getSheetByName(SPICEJET_CONFIG.DATA_SHEET_NAME);
+  if (sh && sh.getLastRow() > 1) sh.getRange(2, 1, sh.getLastRow() - 1, sh.getLastColumn()).clearContent();
+  Logger.log('✅ SpiceJet data cleared');
+}
