@@ -25,7 +25,9 @@ One Apps Script pipeline. Drop the quarter's PDFs in a Drive folder, click 📂 
 
 
 # Outcome
-  Before       
+
+# Before
+
   1. Effort per quarter	--> 70–90 hours
   2. People needed      --> 5–6 agents
   3. Values typed by hand ---> ~85,500
@@ -55,19 +57,17 @@ Drive folder (PDFs)
 
 # Reliability design
 
-            Concern	                                                              Handling
-Duplicate rows on re-run	                    ProcessedLog sheet stores file ID + file name; a re-run skips both. Name-based skipping also catches re-uploaded copies.
+1. Duplicate rows on re-run	---> ProcessedLog sheet stores file ID + file name; a re-run skips both. Name-based skipping also catches re-uploaded copies.
 
-Bad PDFs	                                    Each failure is logged as ERROR: <message>; non-invoice PDFs as NO_DATA:; repeats as DUPLICATE:; files that keep failing become
-                                              SKIPPED_PERMANENT after MAX_ATTEMPTS (4). Error rows are excluded from the "already processed" sets, so a fixed file is retried.
+2. Bad PDFs --->  Each failure is logged as ERROR: <message>; non-invoice PDFs as NO_DATA:; repeats as DUPLICATE:; files that keep failing become SKIPPED_PERMANENT after MAX_ATTEMPTS(4).                   Error rows are excluded from the "already processed" sets, so a fixed file is retried.
 
-Apps Script 6-minute limit	                  MAX_RUNTIME_MS guard stops cleanly, then scheduleNextRun() installs a one-off trigger; when nothing is left, deleteAllTriggers() removes it.
+3. Apps Script 6-minute limit ---> MAX_RUNTIME_MS guard stops cleanly, then scheduleNextRun() installs a one-off trigger; when nothing is left, deleteAllTriggers() removes it.
 
-Drive/PDF conversion throttling	              Retry with exponential backoff on conversion, and a configurable FILE_SLEEP_MS between files.
+4. Drive/PDF conversion throttling --->  Retry with exponential backoff on conversion, and a configurable FILE_SLEEP_MS between files.
 
-Temp file litter	                            The converted Google Doc is deleted in a finally block.
+5. Temp file litter ---> The converted Google Doc is deleted in a finally block.
 
-Debugging	                                    debugInvoiceByName(), debugSingleInvoice(), per-airline *_DEBUG_DUMP and clearProcessedLog() / clearDataSheet() helpers.
+6.Debugging --->  debugInvoiceByName(), debugSingleInvoice(), per-airline *_DEBUG_DUMP and clearProcessedLog() / clearDataSheet() helpers.
 
 
 # Tech
