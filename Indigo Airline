@@ -1,0 +1,800 @@
+// ============================================================================
+// MMT Invoice Automation - Indigo parser
+// ----------------------------------------------------------------------------
+// Portfolio copy: the Drive folder ID and spreadsheet ID below are placeholders.
+// Replace them with your own (see SETUP.md) before running. Configuration lives
+// in CONFIG.
+// ============================================================================
+
+function onOpen() {
+  const ui = SpreadsheetApp.getUi();
+  ui.createMenu("📂 MMT")
+    .addItem("🚀 Indigo", "processAllInvoices")
+    .addSeparator()
+    .addItem("🚀 AirIndia", "processAllInvoices_AirIndia")
+    .addSeparator()
+    .addItem("🚀 AirIndia_Express", "AIX_RUN")
+    .addSeparator()
+    .addItem("🚀 SpiceJet", "SPICEJET_RUN")
+    .addSeparator()
+    .addItem("🚀 Akasa", "AKASA_RUN")
+    .addToUi();
+}
+
+
+const CONFIG = {
+  FOLDER_ID:        'PASTE_INVOICE_FOLDER_ID',
+  SPREADSHEET_ID:   'PASTE_INVOICE_TRACKER_SPREADSHEET_ID',
+  DATA_SHEET_NAME:  'Indigo',
+  LOG_SHEET_NAME:   'ProcessedLog',
+  MAX_RUNTIME_MS:   5 * 60 * 1000,
+  TRIGGER_FN_NAME:  'processAllInvoices',
+  MAX_ATTEMPTS:     4                     // give up on a file after 4 failures
+};
+
+const SERVICE_TYPES = [                    // same 5 output categories, wider matching
+  { display: 'Air Travel and related charges', regex: /(?:air\s+(?:travel|transportation|transport|fare|ticket)\s+(?:and\s+)?related\s+charges|related\s+charges|air\s+travel)/i },
+  { display: 'Airport Charges',                regex: /airport\s+(?:charges?|fee|fees|tax(?:es)?)/i },
+  { display: 'Misc. Services',                 regex: /misc(?:ellaneous)?\.?\s+services|ancillary\s+(?:services?|charges)|other\s+services/i },
+  { display: 'Meal',                           regex: /\bmeal\b|\bcatering\b/i },
+  { display: 'Good Karma',                     regex: /good\s+karma/i }
+];
+
+
+/* =====================================================================
+   MAIN PROCESSING FUNCTION
+   ===================================================================== */
+function processAllInvoices() {
+  const startTime = Date.now();
+
+  const folder    = DriveApp.getFolderById(CONFIG.FOLDER_ID);
+  const ss        = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID);
+  const dataSheet = ss.getSheetByName(CONFIG.DATA_SHEET_NAME);
+  const logSheet  = getOrCreateLogSheet(ss);
+
+  const lastRow = logSheet.getLastRow();
+  const logData = lastRow > 1
+    ? logSheet.getRange(2, 1, lastRow - 1, 2).getValues()
+    : [];
+
+  const processedIds   = new Set();
+  const processedNames = new Set();
+
+  logData.forEach(row => {
+    const fileId   = String(row[0]).trim();
+    const fileName = String(row[1]).trim();
+    const isError     = fileName.indexOf('ERROR')     !== -1;
+    const isNoData    = fileName.indexOf('NO_DATA')   !== -1;
+    const isDuplicate = fileName.indexOf('DUPLICATE') !== -1;
+    const isSkipped   = fileName.indexOf('SKIPPED_PERMANENT') !== -1;
+
+    if (fileId && !isError && !isNoData && !isDuplicate && !isSkipped) processedIds.add(fileId);
+    if (fileName && !isError && !isNoData && !isDuplicate && !isSkipped) processedNames.add(fileName.toLowerCase().trim());
+  });
+
+  Logger.log('📋 Already processed — IDs: ' + processedIds.size + ' | Unique Names: ' + processedNames.size);
+
+  const files = [];
+  const it = folder.getFilesByType(MimeType.PDF);
+  while (it.hasNext()) files.push(it.next());
+  Logger.log('📁 Total PDFs in folder: ' + files.length);
+
+  let s = 0, f = 0, sk = 0, processed = 0;
+  let timedOut = false;
+
+  for (const file of files) {
+    if (Date.now() - startTime > CONFIG.MAX_RUNTIME_MS) {
+      Logger.log('⏱ Approaching 6-min timeout — will resume in next run');
+      timedOut = true;
+      break;
+    }
+
+    const fileId       = file.getId();
+    const fileName     = file.getName();
+    const fileNameNorm = fileName.toLowerCase().trim();
+
+    if (processedIds.has(fileId)) {
+      Logger.log('⏭ [ID-DUPLICATE]   Skipping: ' + fileName);
+      sk++;
+      continue;
+    }
+
+    if (processedNames.has(fileNameNorm)) {
+      Logger.log('⏭ [NAME-DUPLICATE] Skipping: ' + fileName);
+      logSheet.appendRow([fileId, 'DUPLICATE: ' + fileName, new Date()]);
+      processedIds.add(fileId);   // count it as handled so the run can finish
+      sk++;
+      continue;
+    }
+
+    // Give up on files that keep failing
+    const prevFailures = logData.filter(r =>
+      String(r[0]) === fileId &&
+      /(NO_DATA|ERROR)/.test(String(r[1]))
+    ).length;
+
+    if (prevFailures >= CONFIG.MAX_ATTEMPTS) {
+      Logger.log('⛔ Giving up after ' + prevFailures + ' failed attempts: ' + fileName);
+      logSheet.appendRow([fileId, 'SKIPPED_PERMANENT: ' + fileName, new Date()]);
+      processedIds.add(fileId);
+      processedNames.add(fileNameNorm);
+      sk++;
+      continue;
+    }
+
+    processed++;
+    Logger.log('📄 [' + processed + '] ' + fileName);
+
+    try {
+      const data = extractInvoiceData(file);
+
+      if (!data || data.serviceRows.length === 0) {
+        logSheet.appendRow([fileId, 'NO_DATA: ' + fileName, new Date()]);
+        f++;
+        continue;
+      }
+
+      // Build clickable PDF link (shows filename, opens PDF on click)
+      const pdfLink = '=HYPERLINK("' + file.getUrl() + '","' + fileName.replace(/"/g, '""') + '")';
+
+      /*
+        Sheet columns order:
+        Date | Taxable/Non-Taxable | Vendor Name | Vendor GSTN | Customer GSTN |
+        Bill Number | Service Type | Amount excluding GST | Non Taxable value |
+        GST | Total | Bill Date | HSN/SAC Code | GST Rate | Place of Supply |
+        Booking ID | Invoice Type | GSTIN Customer Name | PDF Link
+      */
+      const out = data.serviceRows.map(svc => [
+        new Date(),
+        svc.taxableNonTaxable,
+        data.vendorName,
+        data.vendorGSTN,
+        data.customerGSTN,
+        data.billNumber,
+        svc.description,
+        svc.amountExcludingGST,
+        svc.nonTaxableValue,
+        svc.gstAmount,
+        svc.totalIncludingTax,
+        data.billDate,
+        svc.sacCode,
+        svc.gstRate,
+        data.placeOfSupply,
+        data.bookingId,
+        data.invoiceType,
+        data.gstinCustomerName,
+        pdfLink
+      ]);
+
+      const startRow = Math.max(dataSheet.getLastRow() + 1, 2);
+      dataSheet.getRange(startRow, 1, out.length, out[0].length).setValues(out);
+
+      logSheet.appendRow([fileId, fileName, new Date()]);
+      processedIds.add(fileId);
+      processedNames.add(fileNameNorm);
+
+      s++;
+      Logger.log('   ✅ ' + out.length + ' rows added for: ' + fileName);
+
+    } catch (e) {
+      Logger.log('   ❌ ' + e.message);
+      try {
+        logSheet.appendRow([fileId, 'ERROR: ' + e.message, new Date()]);
+      } catch (e2) {}
+      f++;
+    }
+  }
+
+  Logger.log('🏁 Batch done — ✅' + s + ' ⏭' + sk + ' ❌' + f +
+             ' (elapsed ' + ((Date.now() - startTime) / 1000).toFixed(0) + 's)');
+
+  // FIX 3: retry if any file failed OR we timed out. Files not in
+  // processedIds are exactly: failures + files we never reached.
+  const pending = files.length - processedIds.size;
+  if (timedOut || pending > 0) {
+    scheduleNextRun();
+    Logger.log('⏭ Scheduled next run — ~' + pending + ' files still pending');
+  } else {
+    deleteAllTriggers();
+    Logger.log('🎉 ALL DONE — no more triggers scheduled');
+  }
+}
+
+
+/* =====================================================================
+   TRIGGER MANAGEMENT
+   ===================================================================== */
+function scheduleNextRun() {
+  deleteAllTriggers();
+  ScriptApp.newTrigger(CONFIG.TRIGGER_FN_NAME)
+           .timeBased()
+           .after(60 * 1000)
+           .create();
+}
+
+function deleteAllTriggers() {
+  ScriptApp.getProjectTriggers().forEach(t => {
+    if (t.getHandlerFunction() === CONFIG.TRIGGER_FN_NAME) {
+      ScriptApp.deleteTrigger(t);
+    }
+  });
+}
+
+function stopAutoProcessing() {
+  deleteAllTriggers();
+  Logger.log('🛑 All auto-triggers deleted');
+}
+
+
+/* =====================================================================
+   EXTRACTION
+   ===================================================================== */
+
+// FIX 1: OCR conversion — resource mimeType must be the SOURCE type
+// ('application/pdf'), not the Google Docs target type.
+// FIX 2 handled in extractInvoiceData (poll for OCR text).
+function convertPdfToTempDoc(file) {
+  const blob = file.getBlob();
+  let lastErr = null;
+
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      return Drive.Files.insert(
+        {
+          title: 'TEMP_' + file.getName(),
+          mimeType: blob.getContentType()   // e.g. 'application/pdf'
+        },
+        blob,
+        { ocr: true, ocrLanguage: 'en' }    // ocr:true → converts to Google Doc + OCRs
+      );
+    } catch (e) {
+      lastErr = e;
+      Logger.log('   ⚠️ Conversion attempt ' + attempt + ' failed: ' + e.message);
+      if (attempt < 3) Utilities.sleep(2000 * attempt);
+    }
+  }
+
+  throw new Error('Conversion failed after 3 attempts: ' +
+                  (lastErr ? lastErr.message : 'unknown error'));
+}
+
+function extractInvoiceData(file) {
+  let tempDoc;
+
+  try {
+    tempDoc = convertPdfToTempDoc(file);
+  } catch (e) {
+    throw new Error('Conversion failed: ' + e.message);
+  }
+
+  try {
+    const doc      = DocumentApp.openById(tempDoc.id);
+    const body     = doc.getBody();
+
+    // FIX 2: OCR is asynchronous — give the converted doc a few seconds to
+    // receive its OCR text before reading.
+    let fullText = '';
+    for (let i = 1; i <= 6; i++) {
+      try {
+        fullText = body.getText() || '';
+      } catch (e) {
+        fullText = '';
+      }
+      if (fullText.trim()) break;
+      Logger.log('   ⏳ OCR still processing… (wait ' + i + '/6)');
+      Utilities.sleep(5000);
+    }
+
+    // Clear error if the PDF converted but no text came out
+    if (!fullText || !fullText.trim()) {
+      throw new Error('PDF converted but contains NO text — file is scanned/image-only (over OCR limit) or password-protected');
+    }
+
+    const fileName = file.getName();
+
+    const r = { serviceRows: [] };
+
+    r.vendorName = 'InterGlobe Aviation Limited';
+
+    const custPos = fullText.indexOf('GSTIN of Customer');
+    const vArea   = custPos > 0 ? fullText.substring(0, custPos) : fullText;
+
+    r.vendorGSTN  = regexExtract(vArea, /GSTIN\s*:?\s*([A-Z0-9]{15})/i);
+    r.customerGSTN = regexExtract(fullText, /GSTIN\s+of\s+Customer\s*:?\s*([A-Z0-9]{15})/i);
+    r.billNumber  = regexExtract(fullText, /Number\s*:?\s*([A-Z0-9]+)/i);
+    r.billDate    = regexExtract(fullText, /Date\s*:?\s*([\d]{1,2}[\-\/\s][A-Za-z]{3}[\-\/\s]\d{4})/i);
+
+    const pm = fullText.match(/Place\s+of\s+Supply\s*:?\s*([A-Za-z]+(?:\s+[A-Za-z]+)?)/i);
+    r.placeOfSupply = pm ? pm[1].replace(/\s*GSTIN.*$/i, '').trim() : '';
+
+    r.bookingId         = fileName.split('_')[0] || '';
+    r.invoiceType       = extractInvoiceType(fullText);
+    r.gstinCustomerName = extractGstinCustomerName(fullText);
+    r.serviceRows       = parseServiceRows(fullText);
+
+    Logger.log(
+      '   Found ' + r.serviceRows.length +
+      ' service rows | Type: ' + r.invoiceType +
+      ' | Customer: ' + r.gstinCustomerName
+    );
+
+    return r;
+
+  } finally {
+    try {
+      DriveApp.getFileById(tempDoc.id).setTrashed(true);
+    } catch(e) {}
+  }
+}
+
+
+/* =====================================================================
+   Extract Invoice Type
+   ===================================================================== */
+function extractInvoiceType(fullText) {
+  if (!fullText) return '';
+
+  const topArea = fullText.substring(0, 800);
+
+  const patterns = [
+    { regex: /GST\s+Credit\s+Note/i,      value: 'GST Credit Note' },
+    { regex: /GST\s+Debit\s+Note/i,       value: 'GST Debit Note' },
+    { regex: /Credit\s+Note/i,            value: 'Credit Note' },
+    { regex: /Debit\s+Note/i,             value: 'Debit Note' },
+    { regex: /Proforma\s+Invoice/i,       value: 'Proforma Invoice' },
+    { regex: /Revised\s+Tax\s+Invoice/i,  value: 'Revised Tax Invoice' },
+    { regex: /Supplementary\s+Invoice/i,  value: 'Supplementary Invoice' },
+    { regex: /Tax\s+Invoice/i,            value: 'Tax Invoice' },
+    { regex: /Bill\s+of\s+Supply/i,       value: 'Bill of Supply' },
+    { regex: /Invoice/i,                  value: 'Invoice' }
+  ];
+
+  for (const p of patterns) {
+    if (p.regex.test(topArea)) return p.value;
+  }
+
+  for (const p of patterns) {
+    if (p.regex.test(fullText)) return p.value;
+  }
+
+  return 'Other';
+}
+
+
+/* =====================================================================
+   Extract GSTIN Customer Name
+   ===================================================================== */
+function extractGstinCustomerName(fullText) {
+  if (!fullText) return '';
+
+  const m = fullText.match(/GSTIN\s+Customer\s+Name\s*:?\s*([^\r\n]+)/i);
+  if (!m) return '';
+
+  let name = m[1].trim();
+
+  name = name.replace(/\s{2,}Currency.*$/i, '')
+             .replace(/\s+Currency\s*:.*$/i, '')
+             .replace(/\s+Place\s+of\s+Supply.*$/i, '')
+             .trim();
+
+  return name;
+}
+
+
+/* =====================================================================
+   BULLETPROOF NUMBER EXTRACTOR
+   ===================================================================== */
+function extractNumbersFromText(text) {
+  if (!text) return [];
+
+  const result = [];
+  const segments = text.match(/[\d.,]+/g) || [];
+
+  segments.forEach(seg => {
+    if (!/\d/.test(seg)) return;
+
+    let remaining = seg;
+
+    while (remaining.length > 0) {
+      remaining = remaining.replace(/^[^\d]+/, '');
+      if (!remaining) break;
+
+      // Number with exactly 2 decimal places
+      let m = remaining.match(/^(\d{1,3}(?:,\d{3})+|\d+)\.(\d{2})(?!\d)/);
+      if (m) {
+        result.push(m[1] + '.' + m[2]);
+        remaining = remaining.substring(m[0].length);
+        continue;
+      }
+
+      // Decimal number glued with another number
+      m = remaining.match(/^(\d{1,3}(?:,\d{3})+|\d+)\.(\d{2})/);
+      if (m) {
+        result.push(m[1] + '.' + m[2]);
+        remaining = remaining.substring(m[0].length);
+        continue;
+      }
+
+      // Integer only
+      m = remaining.match(/^(\d{1,3}(?:,\d{3})+|\d+)(?!\d|\.)/);
+      if (m) {
+        result.push(m[1]);
+        remaining = remaining.substring(m[0].length);
+        continue;
+      }
+
+      // Integer at the end of a segment
+      m = remaining.match(/^(\d+)/);
+      if (m) {
+        result.push(m[1]);
+        remaining = remaining.substring(m[0].length);
+        continue;
+      }
+
+      remaining = remaining.substring(1);
+    }
+  });
+
+  return result;
+}
+
+
+/* =====================================================================
+   FINAL PARSER
+
+   Column order per service row (after SAC):
+     [0] Taxable Value
+     [1] NonTaxable/Exempted Value
+     [2] Total
+     [3] IGST Tax %
+     [4] IGST Amount
+     [5] CGST Tax %
+     [6] CGST Amount
+     [7] SGST Tax %
+     [8] SGST Amount
+     [9] CESS Tax %       (only if CESS column exists)
+     [10] CESS Amount     (only if CESS column exists)
+     [last] Total (Incl Taxes)
+   ===================================================================== */
+function parseServiceRows(fullText) {
+  const rows = [];
+
+  let descIdx = fullText.search(/Description/i);
+  if (descIdx < 0) descIdx = fullText.search(/Particulars/i);
+
+  let gtIdx = fullText.search(/Grand\s*Total/i);
+  if (gtIdx < 0) gtIdx = fullText.lastIndexOf('Total');
+  if (gtIdx < 0) gtIdx = fullText.search(/TOTAL/i);
+
+  if (descIdx < 0 || gtIdx < 0 || gtIdx <= descIdx) {
+    Logger.log('   ❌ NO_DATA: table boundaries not found — descIdx=' + descIdx + ' gtIdx=' + gtIdx);
+    Logger.log('   📄 First 800 chars of extracted text:');
+    Logger.log(fullText.substring(0, 800));
+    return rows;
+  }
+
+  const region = fullText.substring(descIdx, gtIdx);
+  const flat   = region.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+
+  const hasCess = /\bCESS\b/i.test(region);
+  const EXPECTED_NUMS_PER_ROW = hasCess ? 12 : 10;
+
+  Logger.log(
+    '   📐 Layout: ' + (hasCess ? 'WITH CESS' : 'NO CESS') +
+    ' → expecting ' + EXPECTED_NUMS_PER_ROW + ' numbers per service row'
+  );
+
+  const found = [];
+
+  SERVICE_TYPES.forEach(svc => {
+    const re = new RegExp(svc.regex.source, 'gi');
+    let m;
+
+    while ((m = re.exec(flat)) !== null) {
+      const next80 = flat.substring(
+        m.index + m[0].length,
+        m.index + m[0].length + 80
+      );
+
+      if (/\d/.test(next80)) {
+        found.push({
+          display: svc.display,
+          pos: m.index,
+          end: m.index + m[0].length
+        });
+        break;
+      }
+    }
+  });
+
+  found.sort((a, b) => a.pos - b.pos);
+
+  if (!found.length) {
+    Logger.log('   ❌ NO_DATA: no known service-type text found in the table region.');
+    Logger.log('   📄 Table region (first 1800 chars):');
+    Logger.log(flat.substring(0, 1800));
+    return rows;
+  }
+
+  let lastSacCode = '';
+
+  for (let i = 0; i < found.length; i++) {
+    const svc = found[i];
+
+    const nextPos = (i + 1 < found.length)
+      ? found[i + 1].pos
+      : flat.length;
+
+    const block = flat.substring(svc.end, nextPos);
+
+    const numsStr = extractNumbersFromText(block);
+    const nums    = numsStr.map(parseNum);
+
+    Logger.log('   🔢 ' + svc.display + ' raw block: "' + block.trim() + '"');
+    Logger.log(
+      '   🔧 ' + svc.display + ' extracted (' + numsStr.length + '): [' +
+      numsStr.join(' | ') + ']'
+    );
+
+    if (nums.length < 3) {
+      Logger.log('   ⚠ Skipping ' + svc.display + ' — too few numbers. Block: "' + block.trim().substring(0, 300) + '"');
+      continue;
+    }
+
+    // Detect SAC (6-digit integer at start)
+    let sacCode  = lastSacCode;
+    let startIdx = 0;
+
+    if (
+      nums[0] >= 100000 &&
+      nums[0] <= 999999 &&
+      nums[0] === Math.floor(nums[0])
+    ) {
+      sacCode     = String(Math.round(nums[0]));
+      lastSacCode = sacCode;
+      startIdx    = 1;
+    }
+
+    const v = nums.slice(startIdx);
+
+    while (v.length < EXPECTED_NUMS_PER_ROW) {
+      v.push(0);
+    }
+
+    // Column mapping
+    const taxableVal    = v[0];
+    const nonTaxableVal = v[1];
+
+    // v[2] = Total (ignored — we compute)
+    const igstR = v[3];
+    const igstA = v[4];
+    const cgstR = v[5];
+    const cgstA = v[6];
+    const sgstR = v[7];
+    const sgstA = v[8];
+
+    let cessR = 0;
+    let cessA = 0;
+    let totalI = 0;
+
+    if (hasCess) {
+      cessR  = v[9];
+      cessA  = v[10];
+      totalI = v[11];
+    } else {
+      totalI = v[9];
+    }
+
+    // GST calculation
+    let totalGST = 0;
+    let rate = 0;
+
+    if (igstA > 0) {
+      totalGST = +(igstA + cessA).toFixed(2);
+      rate     = igstR;
+    } else if (cgstA > 0 || sgstA > 0) {
+      totalGST = +(cgstA + sgstA + cessA).toFixed(2);
+      rate     = +(cgstR + sgstR).toFixed(2);
+    }
+
+    if (rate > 30) rate = 0;
+
+    // Rate fallback
+    if (totalGST > 0 && rate === 0 && taxableVal > 0) {
+      const computed = (totalGST / taxableVal) * 100;
+      const std = [5, 12, 18, 28];
+
+      let closest = std[0];
+      let minD = Math.abs(computed - std[0]);
+
+      std.forEach(s => {
+        const d = Math.abs(computed - s);
+
+        if (d < minD) {
+          minD = d;
+          closest = s;
+        }
+      });
+
+      rate = (minD <= 1)
+        ? closest
+        : Math.round(computed * 100) / 100;
+    }
+
+    const hasTax     = totalGST > 0;
+    const amtExcl    = hasTax ? taxableVal : nonTaxableVal;
+    const finalTotal = totalI > 0 ? totalI : amtExcl + totalGST;
+
+    Logger.log(
+      '   ✅ ' + svc.display +
+      ' → Taxable=' + taxableVal +
+      ' NonTax=' + nonTaxableVal +
+      ' | IGST=' + igstR + '%/' + igstA +
+      ' CGST=' + cgstR + '%/' + cgstA +
+      ' SGST=' + sgstR + '%/' + sgstA +
+      ' CESS=' + cessR + '%/' + cessA +
+      ' | TotalIncl=' + finalTotal +
+      ' | FinalRate=' + rate + '%'
+    );
+
+    rows.push({
+      description:        svc.display,
+      sacCode:            sacCode,
+      taxableNonTaxable:  hasTax ? 'Taxable' : 'Non-Taxable',
+      amountExcludingGST: amtExcl.toFixed(2),
+      nonTaxableValue:    nonTaxableVal.toFixed(2),
+      gstAmount:          totalGST.toFixed(2),
+      totalIncludingTax:  finalTotal.toFixed(2),
+      gstRate:            rate > 0 ? rate.toFixed(2) + '%' : '0.00%'
+    });
+  }
+
+  return rows;
+}
+
+
+/* ============ HELPERS ============ */
+function getOrCreateLogSheet(ss) {
+  let s = ss.getSheetByName(CONFIG.LOG_SHEET_NAME);
+
+  if (!s) {
+    s = ss.insertSheet(CONFIG.LOG_SHEET_NAME);
+    s.appendRow(['File ID', 'File Name', 'Processed On']);
+  }
+
+  return s;
+}
+
+function parseNum(str) {
+  if (str === null || str === undefined) return 0;
+
+  const c = String(str)
+    .replace(/,/g, '')
+    .replace(/[^0-9.\-]/g, '');
+
+  const n = parseFloat(c);
+
+  return isNaN(n) ? 0 : n;
+}
+
+function regexExtract(text, regex) {
+  if (!text) return '';
+
+  const m = text.match(regex);
+
+  return (m && m[1]) ? m[1].trim() : '';
+}
+
+
+/* ============ UTILITY ============ */
+function countFolderFiles() {
+  const folder = DriveApp.getFolderById(CONFIG.FOLDER_ID);
+  const it = folder.getFilesByType(MimeType.PDF);
+
+  let count = 0;
+
+  while (it.hasNext()) {
+    it.next();
+    count++;
+  }
+
+  Logger.log('📁 Total PDFs: ' + count);
+}
+
+function clearProcessedLog() {
+  const ss = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID);
+  const sh = ss.getSheetByName(CONFIG.LOG_SHEET_NAME);
+
+  if (sh && sh.getLastRow() > 1) {
+    sh.getRange(2, 1, sh.getLastRow() - 1, 3).clearContent();
+  }
+
+  Logger.log('✅ Log cleared');
+}
+
+function clearDataSheet() {
+  const ss = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID);
+  const sh = ss.getSheetByName(CONFIG.DATA_SHEET_NAME);
+
+  if (sh.getLastRow() > 1) {
+    sh.getRange(2, 1, sh.getLastRow() - 1, sh.getLastColumn()).clearContent();
+  }
+
+  Logger.log('✅ Data cleared');
+}
+
+
+/* =====================================================================
+   DIAGNOSTICS
+   ===================================================================== */
+
+// Run with any part of a file name, e.g.
+//   debugInvoiceByName('NF90116372787490')  or  debugInvoiceByName('TAX_INVOICE_7')
+function debugInvoiceByName(partOfName) {
+  const folder = DriveApp.getFolderById(CONFIG.FOLDER_ID);
+  const it = folder.getFilesByType(MimeType.PDF);
+
+  let targetFile = null;
+
+  while (it.hasNext()) {
+    const f = it.next();
+
+    if (f.getName().toLowerCase().indexOf(String(partOfName).toLowerCase()) !== -1) {
+      targetFile = f;
+      break;
+    }
+  }
+
+  if (!targetFile) {
+    Logger.log('❌ No file found containing "' + partOfName + '"');
+    return;
+  }
+
+  Logger.log('🔍 Debugging: ' + targetFile.getName());
+  const data = extractInvoiceData(targetFile);
+  Logger.log('═══════ FINAL PARSED ═══════');
+  Logger.log(JSON.stringify(data.serviceRows, null, 2));
+}
+
+function debugSingleInvoice() {
+  const folder = DriveApp.getFolderById(CONFIG.FOLDER_ID);
+  const it = folder.getFilesByType(MimeType.PDF);
+
+  const TARGET_NAME = 'NF90103369382564_IndiGo_CREDIT_8.pdf';
+
+  let targetFile = null;
+
+  while (it.hasNext()) {
+    const f = it.next();
+
+    if (f.getName() === TARGET_NAME) {
+      targetFile = f;
+      break;
+    }
+  }
+
+  if (!targetFile) {
+    Logger.log('❌ File not found');
+    return;
+  }
+
+  Logger.log('🔍 Debugging: ' + targetFile.getName());
+
+  const data = extractInvoiceData(targetFile);
+
+  Logger.log('═══════ FINAL PARSED ═══════');
+  Logger.log(JSON.stringify(data.serviceRows, null, 2));
+}
+
+function testSplitter() {
+  const cases = [
+    '21,440.000.00 21,440.005.00 1,072.00 0.00 0.00 0.00 0.00 0 0.00 22,512.00',
+    '0.00 2,230.00 2,230.00 0.00 0.00 0.00 0.00 0.00 0.00 0 0.00 2,230.00',
+    '996425 21,440.000.00 21,440.005.00 1,072.00 0.00 0.00 0.00 0.00 0 0.00 22,512.00'
+  ];
+
+  cases.forEach((c, i) => {
+    Logger.log('\nTest ' + (i + 1) + ': "' + c + '"');
+    Logger.log('  → ' + JSON.stringify(extractNumbersFromText(c)));
+  });
+}
