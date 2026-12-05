@@ -1,0 +1,497 @@
+// ============================================================================
+// MMT Invoice Automation - Air India parser
+// ----------------------------------------------------------------------------
+// Portfolio copy: the Drive folder ID and spreadsheet ID below are placeholders.
+// Replace them with your own 
+// ============================================================================
+
+const CONFIG_AIRINDIA = {
+  FOLDER_ID:       'PASTE_INVOICE_FOLDER_ID',
+  SPREADSHEET_ID:  'PASTE_INVOICE_TRACKER_SPREADSHEET_ID',
+  DATA_SHEET_NAME: 'Air_india',
+  LOG_SHEET_NAME:  'ProcessedLog1'
+};
+
+function processAllInvoices_AirIndia() {
+  const folder    = DriveApp.getFolderById(CONFIG_AIRINDIA.FOLDER_ID);
+  const ss        = SpreadsheetApp.openById(CONFIG_AIRINDIA.SPREADSHEET_ID);
+  const dataSheet = ss.getSheetByName(CONFIG_AIRINDIA.DATA_SHEET_NAME);
+  if (!dataSheet) {
+    throw new Error('Data sheet "' + CONFIG_AIRINDIA.DATA_SHEET_NAME +
+      '" not found in spreadsheet. Check the exact tab name (case/spacing sensitive) and update CONFIG_AIRINDIA.DATA_SHEET_NAME.');
+  }
+
+  const logSheet  = getOrCreateLogSheet_AirIndia(ss);
+
+  /* ── DUPLICATE DETECTION (File ID + File Name) ─────────────────── */
+  const lastRow = logSheet.getLastRow();
+  const logData = lastRow > 1
+    ? logSheet.getRange(2, 1, lastRow - 1, 2).getValues()
+    : [];
+
+  const processedIds   = new Set();
+  const processedNames = new Set();
+
+  logData.forEach(row => {
+    const fileId   = String(row[0]).trim();
+    const fileName = String(row[1]).trim();
+    const isError     = fileName.indexOf('ERROR')     !== -1;
+    const isNoData    = fileName.indexOf('NO_DATA')   !== -1;
+    const isDuplicate = fileName.indexOf('DUPLICATE') !== -1;
+
+    if (fileId && !isError && !isNoData && !isDuplicate) {
+      processedIds.add(fileId);
+    }
+    if (fileName && !isError && !isNoData && !isDuplicate) {
+      processedNames.add(fileName.toLowerCase().trim());
+    }
+  });
+
+  Logger.log('📋 Already processed — IDs: ' + processedIds.size +
+             ' | Unique Names: ' + processedNames.size);
+
+  const files = folder.getFilesByType(MimeType.PDF);
+  let s = 0, f = 0, sk = 0;
+
+  while (files.hasNext()) {
+    const file         = files.next();
+    const fileId       = file.getId();
+    const fileName     = file.getName();
+    const fileNameNorm = fileName.toLowerCase().trim();
+
+    /* ── SKIP CHECK ───────────────────────────────────────────────
+       Skip if File ID already in log  →  same file processed before
+       Skip if File Name already in log →  duplicate copy of same PDF
+    ─────────────────────────────────────────────────────────────── */
+    if (processedIds.has(fileId)) {
+      Logger.log('⏭ [ID-DUPLICATE]   Skipping (same File ID): ' + fileName);
+      sk++;
+      continue;
+    }
+
+    if (processedNames.has(fileNameNorm)) {
+      Logger.log('⏭ [NAME-DUPLICATE] Skipping (same File Name): ' + fileName);
+      logSheet.appendRow([fileId, 'DUPLICATE: ' + fileName, new Date()]);
+      sk++;
+      continue;
+    }
+
+    Logger.log('📄 ' + fileName);
+    try {
+      const data = extractInvoiceData_AirIndia(file);
+
+      if (!data || data.serviceRows.length === 0) {
+        logSheet.appendRow([fileId, 'NO_DATA: ' + fileName, new Date()]);
+        f++;
+        continue;
+      }
+
+      // 🆕 Build clickable PDF link (shows filename, opens PDF on click)
+      const pdfLink = '=HYPERLINK("' + file.getUrl() + '","' + fileName.replace(/"/g, '""') + '")';
+
+      // Sheet columns order:
+      // Date | Taxable/Non-Taxable | Vendor Name | Vendor GSTN | Customer GSTN | Bill Number | Service Type |
+      // Amount excluding GST | Non Taxable value | GST | Total | Bill Date | HSN/SAC Code | GST Rate |
+      // Place of Supply | Booking ID | Invoice Type | GSTIN Customer Name | PDF link
+
+      const out = data.serviceRows.map(svc => [
+        new Date(),
+        svc.taxableNonTaxable,
+        data.vendorName,
+        data.vendorGSTN,
+        data.customerGSTN,
+        data.billNumber,
+        svc.description,
+        svc.amountExcludingGST,
+        svc.nonTaxableValue,
+        svc.gstAmount,
+        svc.totalIncludingTax,
+        data.billDate,
+        svc.sacCode,
+        svc.gstRate,
+        data.placeOfSupply,
+        data.bookingId,
+        data.invoiceType,
+        data.gstinCustomerName,
+        pdfLink
+      ]);
+
+      dataSheet.getRange(dataSheet.getLastRow() + 1, 1, out.length, out[0].length).setValues(out);
+      logSheet.appendRow([fileId, fileName, new Date()]);
+
+      // Update in-memory sets so later duplicates in the SAME run are caught
+      processedIds.add(fileId);
+      processedNames.add(fileNameNorm);
+
+      s++;
+      Logger.log('   ✅ ' + out.length + ' rows added');
+    } catch (e) {
+      Logger.log('❌ ' + e.message);
+      logSheet.appendRow([fileId, 'ERROR: ' + e.message, new Date()]);
+      f++;
+    }
+    Utilities.sleep(1000);
+  }
+
+  Logger.log('🏁 ✅' + s + ' ⏭' + sk + ' ❌' + f);
+}
+
+function extractInvoiceData_AirIndia(file) {
+  let tempDoc;
+  try {
+    tempDoc = convertPdfToDoc_WithRetry_AirIndia(file);
+  } catch (e) {
+    throw new Error('Conversion failed: ' + e.message);
+  }
+
+  try {
+    const fullText = DocumentApp.openById(tempDoc.id).getBody().getText();
+    const fileName = file.getName();
+
+    const r = { serviceRows: [] };
+
+    r.vendorName = 'AIR INDIA LTD';
+
+    // Vendor GSTIN appears right after "Customer" near top
+    const custPos = fullText.search(/Customer\s*[:\n]/i);
+    const vArea = custPos > 0 ? fullText.substring(0, custPos) : fullText;
+    r.vendorGSTN = regexExtract_AirIndia(vArea, /GSTIN\s*:?\s*([A-Z0-9]{15})/i);
+
+    // Customer GSTIN
+    r.customerGSTN = regexExtract_AirIndia(fullText, /Customer\s+GSTIN\s*:?\s*([A-Z0-9]{15})/i);
+
+    // ⭐ Invoice Type first (needed for bill number + credit note sign logic)
+    r.invoiceType = extractInvoiceType_AirIndia(fullText);
+
+    // ⭐ Bill Number by document type (same idea as Akasa)
+    // Credit Note → Credit Note Number
+    // Debit Note  → Debit Note Number
+    // Tax Invoice → Invoice Number
+    r.billNumber =
+      regexExtract_AirIndia(fullText, /Credit\s+Note\s+Number\s*:?\s*([A-Z0-9\/\-]+)/i) ||
+      regexExtract_AirIndia(fullText, /Debit\s+Note\s+Number\s*:?\s*([A-Z0-9\/\-]+)/i) ||
+      regexExtract_AirIndia(fullText, /(?:GST\s+)?Credit\s+Note\s+No\.?\s*:?\s*([A-Z0-9\/\-]+)/i) ||
+      regexExtract_AirIndia(fullText, /(?:GST\s+)?Debit\s+Note\s+No\.?\s*:?\s*([A-Z0-9\/\-]+)/i) ||
+      regexExtract_AirIndia(fullText, /Invoice\s+Number\s*:?\s*([A-Z0-9\/\-]+)/i) ||
+      regexExtract_AirIndia(fullText, /Invoice\s+No\.?\s*:?\s*([A-Z0-9\/\-]+)/i);
+
+    if (r.billNumber) r.billNumber = r.billNumber.replace(/\s+/g, '');
+
+    // ⭐ Bill Date — Credit/Debit Note Date or Invoice Date
+    r.billDate =
+      regexExtract_AirIndia(fullText, /Credit\s+Note\s+Date\s*:?\s*([\d]{1,2}[\/\-][\d]{1,2}[\/\-]\d{4})/i) ||
+      regexExtract_AirIndia(fullText, /Debit\s+Note\s+Date\s*:?\s*([\d]{1,2}[\/\-][\d]{1,2}[\/\-]\d{4})/i) ||
+      regexExtract_AirIndia(fullText, /Invoice\s+Date\s*:?\s*([\d]{1,2}[\/\-][\d]{1,2}[\/\-]\d{4})/i);
+
+    // Place of Supply
+    const pm = fullText.match(/Place\s+of\s+Supply\s*:?\s*([A-Za-z]+(?:\s+(?!Whether\b)[A-Za-z]+)?)/i);
+    r.placeOfSupply = pm ? pm[1].trim() : '';
+
+    // Booking ID = part of filename before first underscore
+    r.bookingId = fileName.split('_')[0] || '';
+
+    // GSTIN Customer Name
+    r.gstinCustomerName = extractGstinCustomerName_AirIndia(fullText);
+
+    // ⭐ Pass invoice type so Credit Notes get negative amounts
+    r.serviceRows = parseServiceRows_AirIndia(fullText, r.invoiceType);
+
+    Logger.log(
+      '   Found ' + r.serviceRows.length +
+      ' service rows | Type: ' + r.invoiceType +
+      ' | Bill#: ' + r.billNumber +
+      ' | Customer: ' + r.gstinCustomerName
+    );
+
+    return r;
+  } finally {
+    try { DriveApp.getFileById(tempDoc.id).setTrashed(true); } catch (e) {}
+  }
+}
+
+/* =====================================================================
+   Extract Invoice Type from PDF (Air India)
+   ===================================================================== */
+function extractInvoiceType_AirIndia(fullText) {
+  if (!fullText) return '';
+
+  const topArea = fullText.substring(0, 800);
+
+  const patterns = [
+    { regex: /GST\s+Credit\s+Note/i,      value: 'GST Credit Note' },
+    { regex: /GST\s+Debit\s+Note/i,       value: 'GST Debit Note' },
+    { regex: /Credit\s+Note/i,            value: 'Credit Note' },
+    { regex: /Debit\s+Note/i,             value: 'Debit Note' },
+    { regex: /Proforma\s+Invoice/i,       value: 'Proforma Invoice' },
+    { regex: /Revised\s+Tax\s+Invoice/i,  value: 'Revised Tax Invoice' },
+    { regex: /Supplementary\s+Invoice/i,  value: 'Supplementary Invoice' },
+    { regex: /Tax\s+Invoice/i,            value: 'Tax Invoice' },
+    { regex: /Bill\s+of\s+Supply/i,       value: 'Bill of Supply' },
+    { regex: /Invoice/i,                  value: 'Invoice' }
+  ];
+
+  for (const p of patterns) {
+    if (p.regex.test(topArea)) return p.value;
+  }
+  for (const p of patterns) {
+    if (p.regex.test(fullText)) return p.value;
+  }
+  return 'Other';
+}
+
+/* =====================================================================
+   Helper: is this a Credit Note type?
+   ===================================================================== */
+function isCreditNoteType_AirIndia(invType) {
+  const t = String(invType || '').toLowerCase();
+  return t.indexOf('credit note') !== -1;
+}
+
+/* =====================================================================
+   Helper: format amount with optional Credit Note minus sign
+   Avoids showing "-0.00"
+   ===================================================================== */
+function formatAmount_AirIndia(value, invType) {
+  let n = parseNum_AirIndia(value);
+  if (isCreditNoteType_AirIndia(invType)) {
+    n = n * -1;
+  }
+  if (n === 0) return '0.00';
+  return n.toFixed(2);
+}
+
+/* =====================================================================
+   Extract GSTIN Customer Name from PDF (Air India)
+   ===================================================================== */
+function extractGstinCustomerName_AirIndia(fullText) {
+  if (!fullText) return '';
+
+  let m = fullText.match(
+    /Customer\s*(?!GSTIN)[:\s]+([\s\S]+?)(?=\s+(?:Address|State\/?\s*Union|State\s*\/?\s*Union|Customer\s+GSTIN|Supply\s+Type|Place\s+of\s+Supply|Reference\s+Document|Whether\s+Reverse|PNR|Passenger\s+Name|Transaction|Issue\s+Type|Routing|Direction|Original\s+Invoice))/i
+  );
+
+  if (!m) m = fullText.match(/GSTIN\s+Customer\s+Name\s*:?\s*([^\r\n]+)/i);
+  if (!m) m = fullText.match(/Customer\s+Name\s*:?\s*([^\r\n]+)/i);
+  if (!m) m = fullText.match(/Name\s+of\s+Customer\s*:?\s*([^\r\n]+)/i);
+  if (!m) m = fullText.match(/Bill\s+To\s*:?\s*([^\r\n]+)/i);
+
+  if (!m || !m[1]) return '';
+
+  let name = m[1];
+  name = name.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  name = name.replace(
+    /\s+(Address|State|Customer\s+GSTIN|Supply\s+Type|Place\s+of\s+Supply|Reference|Whether|PNR|Passenger|Transaction|Issue|Routing|Direction|Original).*$/i,
+    ''
+  ).trim();
+  name = name.replace(/^[:\-\s]+/, '').trim();
+  return name;
+}
+
+/**
+ * Parse Air India service rows.
+ * Expected table columns order within the captured numeric block:
+ *   [0] Value of service
+ *   [1] Taxable
+ *   [2] Non-Taxable
+ *   [3] Discount
+ *   [4] Net taxable value
+ *   [5] GST %
+ *   [6] CGST
+ *   [7] SGST/UTGST
+ *   [8] IGST
+ *   [9] Total Value
+ *
+ * ⭐ invType: if Credit Note / GST Credit Note → negate monetary fields
+ */
+function parseServiceRows_AirIndia(fullText, invType) {
+  const rows = [];
+
+  const headerIdx = fullText.search(/HSN\s*Code\s*\/?\s*Description/i);
+  const endIdx = fullText.search(/Invoice\s+value\s+\(in\s+words\)/i);
+
+  if (headerIdx < 0) {
+    Logger.log('   ⚠ Header not found');
+    return rows;
+  }
+
+  let region = fullText.substring(headerIdx, endIdx > headerIdx ? endIdx : fullText.length);
+  let flat = region.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+
+  Logger.log('   📋 Flat: ' + flat.substring(0, 800));
+
+  const sacRegex = /(\d{6})\s*-\s*([A-Za-z][A-Za-z0-9\/\s\.,&\-]+?)(?=\s+[\d,]+\.\d{2})/g;
+
+  let m;
+  const matches = [];
+  while ((m = sacRegex.exec(flat)) !== null) {
+    matches.push({
+      sac: m[1],
+      desc: m[2].trim().replace(/\s+/g, ' '),
+      pos: m.index,
+      numStart: m.index + m[0].length
+    });
+  }
+
+  Logger.log('   🔍 SAC rows: ' + matches.length);
+  if (matches.length === 0) return rows;
+
+  const isCN = isCreditNoteType_AirIndia(invType);
+  if (isCN) Logger.log('   ⭐ Credit Note detected — amounts will be negative');
+
+  for (let i = 0; i < matches.length; i++) {
+    const cur = matches[i];
+    const nextPos = (i + 1 < matches.length) ? matches[i + 1].pos : flat.length;
+    const block = flat.substring(cur.numStart, nextPos);
+
+    const numMatchesRaw = block.match(/[\d,]+\.\d{2}|[\d,]+/g) || [];
+    const numsRaw = numMatchesRaw.filter(s => /\d/.test(s));
+    const nums = numsRaw.map(parseNum_AirIndia).filter(n => !isNaN(n));
+
+    Logger.log(
+      '   ▶ ' + cur.sac + ' / ' + cur.desc.substring(0, 50) +
+      ' → [' + nums.slice(0, 12).join(',') + ']'
+    );
+
+    if (nums.length < 3) continue;
+
+    const v = [...nums];
+    const vRaw = [...numMatchesRaw];
+
+    while (v.length < 10) v.push(0);
+    while (vRaw.length < 10) vRaw.push('0');
+
+    const taxableVal = v[1];
+    const nonTaxableVal = v[2];
+
+    const taxableValRaw = vRaw[1];
+    const nonTaxableValRaw = vRaw[2];
+
+    const netTaxable = v[4];
+
+    let gstRate = v[5];
+    const cgstA = v[6];
+    const sgstA = v[7];
+    const igstA = v[8];
+    const totalI = v[9];
+    const totalIRaw = vRaw[9];
+
+    const totalGST = cgstA + sgstA + igstA;
+    if (gstRate > 30) gstRate = 0;
+
+    const hasTax = totalGST > 0 || taxableVal > 0;
+    const amtExcl = hasTax ? (netTaxable || taxableVal) : nonTaxableVal;
+
+    // Base numeric values (positive as parsed from PDF)
+    let amountExcludingGSTNum = hasTax
+      ? (netTaxable || taxableVal)
+      : nonTaxableVal;
+    let nonTaxableValueNum = Number(nonTaxableVal || 0);
+    let gstAmountNum = totalGST > 0 ? totalGST : 0;
+    let totalIncludingTaxNum = (totalI && totalI !== 0)
+      ? totalI
+      : (amountExcludingGSTNum + gstAmountNum);
+
+    // ⭐ Credit Note → apply minus to all monetary fields
+    rows.push({
+      description: cur.desc,
+      sacCode: cur.sac,
+      taxableNonTaxable: hasTax ? 'Taxable' : 'Non-Taxable',
+      amountExcludingGST: formatAmount_AirIndia(amountExcludingGSTNum, invType),
+      nonTaxableValue: formatAmount_AirIndia(nonTaxableValueNum, invType),
+      gstAmount: formatAmount_AirIndia(gstAmountNum, invType),
+      totalIncludingTax: formatAmount_AirIndia(totalIncludingTaxNum, invType),
+      gstRate: gstRate > 0 ? gstRate.toFixed(2) + '%' : '0.00%'
+    });
+  }
+
+  return rows;
+}
+
+/* ============ HELPERS (Air India) ============ */
+
+function convertPdfToDoc_WithRetry_AirIndia(file) {
+  const maxAttempts = 5;
+  let lastErr;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return Drive.Files.insert(
+        { title: 'TEMP_' + file.getName(), mimeType: 'application/vnd.google-apps.document' },
+        file.getBlob()
+      );
+    } catch (e) {
+      lastErr = e;
+      const msg = e.message || '';
+      const isRateLimit = /rate limit|quota|backend error|internal error/i.test(msg);
+
+      if (!isRateLimit || attempt === maxAttempts) throw e;
+
+      const waitMs = Math.pow(2, attempt) * 1000;
+      Logger.log('   ⏳ Rate limited, retrying in ' + (waitMs / 1000) + 's (attempt ' + attempt + '/' + maxAttempts + ')');
+      Utilities.sleep(waitMs);
+    }
+  }
+  throw lastErr;
+}
+
+function getOrCreateLogSheet_AirIndia(ss) {
+  let s = ss.getSheetByName(CONFIG_AIRINDIA.LOG_SHEET_NAME);
+  if (!s) {
+    s = ss.insertSheet(CONFIG_AIRINDIA.LOG_SHEET_NAME);
+    s.appendRow(['File ID', 'File Name', 'Processed On']);
+  }
+  return s;
+}
+
+function parseNum_AirIndia(str) {
+  if (!str) return 0;
+  const c = String(str).replace(/,/g, '').replace(/[^0-9.\-]/g, '');
+  const n = parseFloat(c);
+  return isNaN(n) ? 0 : n;
+}
+
+function regexExtract_AirIndia(text, regex) {
+  if (!text) return '';
+  const m = text.match(regex);
+  return (m && m[1]) ? m[1].trim() : '';
+}
+
+/* ============ UTILITY (Air India) ============ */
+
+function debugDumpText_AirIndia() {
+  const folder = DriveApp.getFolderById(CONFIG_AIRINDIA.FOLDER_ID);
+  const files = folder.getFilesByType(MimeType.PDF);
+  let count = 0;
+
+  while (files.hasNext() && count < 1) {
+    const file = files.next();
+    Logger.log('═══ ' + file.getName() + ' ═══');
+
+    const tempDoc = Drive.Files.insert(
+      { title: 'DEBUG', mimeType: 'application/vnd.google-apps.document' },
+      file.getBlob()
+    );
+
+    Logger.log(DocumentApp.openById(tempDoc.id).getBody().getText());
+    DriveApp.getFileById(tempDoc.id).setTrashed(true);
+    count++;
+  }
+}
+
+function clearProcessedLog_AirIndia() {
+  const ss = SpreadsheetApp.openById(CONFIG_AIRINDIA.SPREADSHEET_ID);
+  const sh = ss.getSheetByName(CONFIG_AIRINDIA.LOG_SHEET_NAME);
+  if (sh && sh.getLastRow() > 1) {
+    sh.getRange(2, 1, sh.getLastRow() - 1, 3).clearContent();
+  }
+  Logger.log('✅ Cleared');
+}
+
+function clearDataSheet_AirIndia() {
+  const ss = SpreadsheetApp.openById(CONFIG_AIRINDIA.SPREADSHEET_ID);
+  const sh = ss.getSheetByName(CONFIG_AIRINDIA.DATA_SHEET_NAME);
+  if (sh && sh.getLastRow() > 1) {
+    sh.getRange(2, 1, sh.getLastRow() - 1, sh.getLastColumn()).clearContent();
+  }
+  Logger.log('✅ Cleared');
+}
