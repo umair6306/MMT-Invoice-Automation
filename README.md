@@ -25,29 +25,32 @@ One Apps Script pipeline. Drop the quarter's PDFs in a Drive folder, click 📂 
 
 
 # Outcome
-                                 Before                                  After
+  Before       
+  1. Effort per quarter	--> 70–90 hours
+  2. People needed      --> 5–6 agents
+  3. Values typed by hand ---> ~85,500
+  4. Errors --> silent, found months later in GSTR
 
-Effort per quarter	          70–90 hours	                              5–6 hours
-People needed	                5–6 agents	                              1 person
-Values typed by hand	         ~85,500	                                  0
-Errors	                 silent, found months later in GSTR	            parsed consistently, every row traceable to its PDF
+  # After
 
+  1. Effort per quarter --> 5–6 hours
+  2. People needed --> 1 person
+  3. Values typed by hand ---> 0
+  4. Errors --> parsed consistently, every row traceable to its PDF.
+	                                  	            
 ≈ 93% reduction in effort, and one person now runs all five airlines from the same menu instead of a team clearing them airline by airline.
 
 
 # What it does
 
 Drive folder (PDFs)
-        │
-        ├─ 1. Skip files already in the ProcessedLog  (by file ID *and* file name)
-        ├─ 2. Convert PDF → temporary Google Doc  (Drive/Docs API, retry + backoff)
-        ├─ 3. Extract text, then per-airline regex/extraction:
-        │        vendor + customer GSTIN, bill no./date, booking ID, invoice type,
-        │        place of supply, GST rate, HSN/SAC
-        ├─ 4. Split service line items (fare, airport charges, misc, meal, seat, …)
-        ├─ 5. Append one row per service line, with a HYPERLINK() back to the PDF
-        ├─ 6. Log the file ID + status, delete the temp Doc
-        └─ 7. If work remains (timeout or failures) → schedule the next run
+1. Skip files already in the ProcessedLog  (by file ID *and* file name)
+2. Convert PDF → temporary Google Doc  (Drive/Docs API, retry + backoff)
+3. Extract text, then per-airline regex/extraction: vendor + customer GSTIN, bill no./date, booking ID, invoice type, place of supply, GST rate, HSN/SAC.
+4. Split service line items (fare, airport charges, misc, meal, seat, …)
+5. Append one row per service line, with a HYPERLINK() back to the PDF
+6. Log the file ID + status, delete the temp Doc
+7. If work remains (timeout or failures) → schedule the next run
 
 
 # Reliability design
