@@ -1,0 +1,708 @@
+// ============================================================================
+// MMT Invoice Automation - Air India Express parser
+// ----------------------------------------------------------------------------
+// Portfolio copy: the Drive folder ID and spreadsheet ID below are placeholders.
+// Replace them with your own
+// ============================================================================
+
+function aixConvertPdf(file) {
+  const blob = file.getBlob();
+  blob.setContentType('application/pdf');
+
+  const BACKOFF_MS = [3000, 8000, 20000, 45000];
+  let lastErr = null;
+  let useOcr = true;   // strategy 1 = source-type mimeType + OCR (proven in IndiGo script)
+
+  for (let attempt = 1; attempt <= BACKOFF_MS.length; attempt++) {
+    try {
+      if (useOcr) {
+        // ✅ v18.1: resource mimeType MUST be the SOURCE type; ocr:true then
+        // converts the PDF into a Google Doc (and OCRs scanned/image PDFs).
+        return Drive.Files.insert(
+          {
+            title: 'TEMP_' + file.getName(),
+            mimeType: 'application/pdf'
+          },
+          blob,
+          { ocr: true, ocrLanguage: 'en' }
+        );
+      }
+      // Fallback: plain text-layer conversion (old v17.5 behaviour)
+      return Drive.Files.insert(
+        {
+          title: 'TEMP_' + file.getName(),
+          mimeType: 'application/vnd.google-apps.document'
+        },
+        blob
+      );
+    } catch (e) {
+      lastErr = e;
+      const msg = String(e && e.message ? e.message : e);
+      Logger.log('   ⚠️ Convert attempt ' + attempt + '/' + BACKOFF_MS.length +
+                 ' failed: ' + msg);
+
+      // Deterministic config error → switch strategy immediately, no retry waste
+      if (/OCR\s+is\s+not\s+supported/i.test(msg)) { useOcr = false; continue; }
+
+      if (attempt < BACKOFF_MS.length) {
+        const isRate = /rate\s*limit|quota|too\s+many/i.test(msg);
+        Utilities.sleep(isRate ? BACKOFF_MS[attempt - 1] * 2 : BACKOFF_MS[attempt - 1]);
+      }
+    }
+  }
+
+  throw new Error('Conversion failed after ' + BACKOFF_MS.length + ' attempts: ' +
+                  (lastErr ? lastErr.message : 'unknown error'));
+}
+
+function aixWaitForText(tempDocId) {
+  const body = DocumentApp.openById(tempDocId).getBody();
+  let text = '';
+  for (let i = 1; i <= 8; i++) {
+    try { text = body.getText() || ''; } catch (e) { text = ''; }
+    if (text.trim()) return text;
+    Logger.log('   ⏳ Converted doc still empty — waiting (' + i + '/8)');
+    Utilities.sleep(4000);
+  }
+  return text;
+}
+
+
+/* ================= MAIN RUN ================= */
+
+function AIX_RUN() {
+  Logger.log('🚀 AIX FINAL v18.1 RUNNING');
+
+  /* ---------------- CONFIG ---------------- */
+  const CFG = {
+    FOLDER_ID:       'PASTE_INVOICE_FOLDER_ID',
+    SPREADSHEET_ID:  'PASTE_INVOICE_TRACKER_SPREADSHEET_ID',
+    DATA_SHEET_NAME: 'Air_Inida_Express',
+    LOG_SHEET_NAME:  'ProcessedLog2',
+    MAX_RUNTIME_MS:  5 * 60 * 1000,   // ✅ safety guard (was unguarded)
+    MAX_ATTEMPTS:    4,               // ✅ give up after 4 failures
+    FILE_SLEEP_MS:   2000             // ✅ gentler on Drive quota (was 1000)
+  };
+
+  const SERVICE_TYPES = [
+    { display: 'Airport Taxes-Pass Through',  regex: /airport\s+taxes[\s\-–—]*pass[\s\-–—]*through/i, passThrough: true },
+    { display: 'Value Pack - Bundle Service', regex: /value\s+pack[\s\-–—]*bundle\s+service/i, passThrough: false },
+    { display: 'Air Ticket charges',          regex: /air\s+ticket\s+charges/i,              passThrough: false },
+    { display: 'Cancellation Charges',        regex: /cancellation\s+charges/i,              passThrough: false },
+    { display: 'Excess Baggage',              regex: /excess\s+baggage/i,                    passThrough: false },
+    { display: 'Seat Charges',                regex: /seat\s+charges/i,                      passThrough: false },
+    { display: 'Convenience Fee',             regex: /convenience\s+fee/i,                   passThrough: false },
+    { display: 'Bundle Service',              regex: /\bbundle\s+service\b/i,                passThrough: false },
+    { display: 'Priority Check-in',           regex: /priority\s+check[\s\-]*in/i,           passThrough: false },
+    { display: 'Preferred Seat',              regex: /preferred\s+seat/i,                    passThrough: false },
+    { display: 'Ancillary Services',          regex: /ancillary\s+services?/i,               passThrough: false },
+    { display: 'Date Change Charges',         regex: /date\s+change\s+charges/i,             passThrough: false },
+    { display: 'Refund Charges',              regex: /refund\s+charges/i,                    passThrough: false },
+    { display: 'Insurance',                   regex: /\binsurance\b/i,                       passThrough: false },
+    { display: 'Boarding Pass',               regex: /boarding\s+pass/i,                    passThrough: false },
+    { display: 'Lounge Access',               regex: /lounge\s+access/i,                    passThrough: false },
+    { display: 'Upgrade Charges',             regex: /upgrade\s+charges/i,                  passThrough: false },
+    { display: 'Pet Charges',                 regex: /pet\s+charges/i,                      passThrough: false },
+    { display: 'Wheelchair Charges',          regex: /wheelchair\s+charges/i,               passThrough: false },
+    { display: 'Sports Equipment',            regex: /sports?\s+equipment/i,                passThrough: false },
+    { display: 'Meal',                        regex: /\bmeal\b/i,                           passThrough: false }
+  ];
+
+  /* ---------------- HELPERS ---------------- */
+
+  function num(str) {
+    if (!str || str === '-') return 0;
+    const n = parseFloat(String(str).replace(/,/g, '').replace(/[^0-9.\-]/g, ''));
+    return isNaN(n) ? 0 : n;
+  }
+
+  function fmt(val) {
+    return parseFloat(val).toFixed(2);
+  }
+
+  function rex(text, regex) {
+    if (!text) return '';
+    const m = text.match(regex);
+    return (m && m[1]) ? m[1].trim() : '';
+  }
+
+  function gstStateName(code) {
+    const map = {
+      '1':'JAMMU AND KASHMIR','2':'HIMACHAL PRADESH','3':'PUNJAB','4':'CHANDIGARH',
+      '5':'UTTARAKHAND','6':'HARYANA','7':'DELHI','8':'RAJASTHAN','9':'UTTAR PRADESH',
+      '10':'BIHAR','11':'SIKKIM','12':'ARUNACHAL PRADESH','13':'NAGALAND','14':'MANIPUR',
+      '15':'MIZORAM','16':'TRIPURA','17':'MEGHALAYA','18':'ASSAM','19':'WEST BENGAL',
+      '20':'JHARKHAND','21':'ODISHA','22':'CHHATTISGARH','23':'MADHYA PRADESH',
+      '24':'GUJARAT','26':'DADRA AND NAGAR HAVELI AND DAMAN AND DIU','27':'MAHARASHTRA',
+      '29':'KARNATAKA','30':'GOA','31':'LAKSHADWEEP','32':'KERALA','33':'TAMIL NADU',
+      '34':'PUDUCHERRY','35':'ANDAMAN AND NICOBAR ISLANDS','36':'TELANGANA',
+      '37':'ANDHRA PRADESH','38':'LADAKH'
+    };
+    return map[String(parseInt(code, 10))] || '';
+  }
+
+  function placeOfSupply(fullText) {
+    let m = fullText.match(/Place\s+of\s+Supply\s*:?\s*([A-Za-z][A-Za-z\s\r\n]*?)\s*\[\s*(\d{1,2})\s*\]/i);
+    if (m) {
+      const name = m[1].replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+      if (name.length > 2) return name.toUpperCase();
+      const mapped = gstStateName(m[2]);
+      if (mapped) return mapped;
+    }
+    m = fullText.match(/Place\s+of\s+Supply[\s\S]{0,60}?\[\s*(\d{1,2})\s*\]/i);
+    if (m) {
+      const mapped = gstStateName(m[1]);
+      if (mapped) return mapped;
+    }
+    m = fullText.match(/Place\s+of\s+Supply\s*:?\s*([A-Za-z][A-Za-z\s]{2,30})/i);
+    if (m) return m[1].replace(/\s+/g, ' ').trim().toUpperCase();
+    return '';
+  }
+
+  function invoiceType(fullText) {
+    const patterns = [
+      { r: /Bill\s+Of\s+Supply\s*[\-–—]?\s*Credit\s+Note/i, v: 'Credit Note' },
+      { r: /Bill\s+Of\s+Supply\s*[\-–—]?\s*Debit\s+Note/i,  v: 'Debit Note' },
+      { r: /GST\s+Credit\s+Note/i,     v: 'GST Credit Note' },
+      { r: /GST\s+Debit\s+Note/i,      v: 'GST Debit Note' },
+      { r: /Credit\s+Note/i,           v: 'Credit Note' },
+      { r: /Debit\s+Note/i,            v: 'Debit Note' },
+      { r: /Proforma\s+Invoice/i,      v: 'Proforma Invoice' },
+      { r: /Revised\s+Tax\s+Invoice/i, v: 'Revised Tax Invoice' },
+      { r: /Tax\s+Invoice/i,           v: 'Tax Invoice' },
+      { r: /Bill\s+of\s+Supply/i,      v: 'Bill of Supply' },
+      { r: /Invoice/i,                 v: 'Invoice' }
+    ];
+    const top = fullText.substring(0, 800);
+    for (const p of patterns) if (p.r.test(top)) return p.v;
+    for (const p of patterns) if (p.r.test(fullText)) return p.v;
+    return 'Other';
+  }
+
+  function customerName(fullText) {
+    let m = fullText.match(
+      /GSTIN\s+Customer\s+Name\s*:?\s*([\s\S]+?)(?=\s+(?:Flight|Place\s+of\s+Supply|Amount\s+In|PNR|Passenger|Description|SAC\s+Code|Currency|GSTIN\s+of\s+Customer|Invoice|Credit\s+Note|Food\s+Uplift))/i
+    );
+    if (!m) m = fullText.match(/Customer\s+Name\s*:?\s*([^\r\n]+)/i);
+    if (!m || !m[1]) return '';
+    let name = m[1].replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+    name = name.replace(/\s+(Flight|Place\s+of\s+Supply|Amount\s+In|PNR|Passenger|Description|SAC\s+Code|Currency|Invoice|Credit\s+Note|Food\s+Uplift).*$/i, '').trim();
+    return name.replace(/^[:\-\s]+/, '').trim();
+  }
+
+  /* ---------------- PARSE ROWS (v18) ---------------- */
+  function parseRows(fullText) {
+    Logger.log('   🔧 PARSER v18 ACTIVE (fallback anchors + reversed layout)');
+
+    const rows = [];
+    let flat = fullText.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+
+    flat = flat.replace(/(\.\d{2})(?=\d)/g, '$1 ')
+               .replace(/(\b99\d{4})(?=[\d,])/g, '$1 ');
+
+    const hasCGST = /\bCGST\b/i.test(fullText);
+    const hasSGST = /\bSGST\b/i.test(fullText);
+    const hasIGST = /\bIGST\b/i.test(fullText);
+
+    let tableFormat = 'NO_GST';
+    if (hasCGST && hasSGST) tableFormat = 'CGST_SGST';
+    else if (hasIGST)       tableFormat = 'IGST';
+
+    Logger.log('   🔍 Table format: ' + tableFormat);
+
+    // ✅ v18: fallback anchor — if "Amount In INR" is absent, start the
+    // amounts block right after the "SAC Code" header instead.
+    const amountInInrMatch =
+      flat.match(/Amount\s+In\s+INR/i) ||
+      flat.match(/SAC\s+Code/i);
+
+    const grandTotalMatches = [];
+    const gtRe = /Grand\s+Total/gi;
+    let gtm;
+    while ((gtm = gtRe.exec(flat)) !== null) grandTotalMatches.push(gtm.index);
+
+    // ✅ v18: fallback anchor — last "Total" if no "Grand Total"
+    if (grandTotalMatches.length === 0) {
+      const tIdx = flat.lastIndexOf('Total');
+      if (tIdx >= 0) grandTotalMatches.push(tIdx);
+    }
+
+    if (!amountInInrMatch || grandTotalMatches.length === 0) {
+      Logger.log('   ❌ Cannot find table anchors (Amount In INR / SAC Code / Grand Total)');
+      return rows;
+    }
+
+    const finalGrandTotalPos = grandTotalMatches[grandTotalMatches.length - 1];
+    const amountsBlockStart  = amountInInrMatch.index + amountInInrMatch[0].length;
+
+    let descBlockStart = -1;
+    const afterAmounts = flat.substring(amountsBlockStart);
+    const descBoundaryMatch = afterAmounts.match(/Description\s+Total\s+Invoice\s+Value/i);
+    if (descBoundaryMatch) {
+      descBlockStart = amountsBlockStart + descBoundaryMatch.index + descBoundaryMatch[0].length;
+    } else {
+      const descRe = /\bDescription\b/gi;
+      let dm, lastDm = null;
+      while ((dm = descRe.exec(flat)) !== null && dm.index < finalGrandTotalPos) {
+        lastDm = dm;
+      }
+      if (lastDm) descBlockStart = lastDm.index + lastDm[0].length;
+    }
+
+    if (descBlockStart < 0) return rows;
+
+    const amountsBlockEnd = descBlockStart - 5;
+    let amountsBlock      = flat.substring(amountsBlockStart, amountsBlockEnd);
+    let descBlock         = flat.substring(descBlockStart, finalGrandTotalPos);
+
+    // 🔧 v17.5 FIX (kept): reversed-layout PDFs — numeric rows before labels
+    const amountsHasNumbers = /[\d,]+\.\d{2}/.test(amountsBlock);
+    if (!amountsHasNumbers && descBlock.length > 20) {
+      let firstDescPos = -1;
+      SERVICE_TYPES.forEach(svc => {
+        const p = descBlock.search(svc.regex);
+        if (p >= 0 && (firstDescPos < 0 || p < firstDescPos)) firstDescPos = p;
+      });
+      if (firstDescPos > 0) {
+        const numericPortion = descBlock.substring(0, firstDescPos);
+        if (/[\d,]+\.\d{2}/.test(numericPortion)) {
+          amountsBlock = numericPortion;
+          descBlock = descBlock.substring(firstDescPos);
+          Logger.log('   🔀 REVERSED LAYOUT detected — split at pos ' + firstDescPos);
+        }
+      }
+    }
+
+    Logger.log('   📋 Amounts block: ' + amountsBlock.substring(0, 400));
+
+    // ---------- Extract all SAC codes from ENTIRE table region ----------
+    const fullTableRegion = flat.substring(amountsBlockStart, finalGrandTotalPos);
+    const allSacsInTable = [];
+    const sacScanRe = /\b(99\d{4})\b/g;
+    let ssm;
+    while ((ssm = sacScanRe.exec(fullTableRegion)) !== null) {
+      allSacsInTable.push(ssm[1]);
+    }
+    Logger.log('   🏷 All SACs in full table region: [' + allSacsInTable.join(', ') + ']');
+
+    // ---------- Extract descriptions ----------
+    const descItems = [];
+    const claimed   = [];
+
+    function overlaps(start, len) {
+      const end = start + len;
+      return claimed.some(r => start < r.end && end > r.start);
+    }
+
+    SERVICE_TYPES.forEach(svc => {
+      const re = new RegExp(svc.regex.source, 'ig');
+      let m;
+      while ((m = re.exec(descBlock)) !== null) {
+        if (overlaps(m.index, m[0].length)) continue;
+        claimed.push({ start: m.index, end: m.index + m[0].length });
+        descItems.push({
+          display:    svc.display,
+          passThrough: svc.passThrough,
+          pos:        m.index,
+          matchEnd:   m.index + m[0].length
+        });
+      }
+    });
+
+    descItems.sort((a, b) => a.pos - b.pos);
+    Logger.log('   🔍 Descriptions matched: ' + descItems.map(d => d.display).join(' , '));
+
+    if (descItems.length === 0) return rows;
+
+    const N = descItems.length;
+
+    for (let i = 0; i < N; i++) {
+      const it     = descItems[i];
+      const segEnd = (i + 1 < N) ? descItems[i + 1].pos : descBlock.length;
+      const seg    = descBlock.substring(it.matchEnd, segEnd);
+      const amtMatch = seg.match(/([\d,]+\.\d{2}|\d+)/);
+      it.totalInvRaw = amtMatch ? amtMatch[1] : '';
+      it.totalInv    = num(it.totalInvRaw);
+    }
+
+    // ---------- Tokenize amounts block ----------
+    const tokenRe = /\b99\d{4}\b|[\d,]+\.\d{2}|\d+(?:\.\d+)?\s*%|(?<!\d)-(?!\d)/g;
+    const tokens  = [];
+    let tm;
+    while ((tm = tokenRe.exec(amountsBlock)) !== null) {
+      const v = tm[0].replace(/\s+/g, '');
+      if (v === '') continue;
+      tokens.push({ val: v, pos: tm.index });
+    }
+    Logger.log('   🔢 Amounts block tokens (' + tokens.length + '): [' +
+               tokens.map(t => t.val).join(' | ') + ']');
+
+    let colsPerRow, grandTotalCols;
+    if (tableFormat === 'IGST') {
+      colsPerRow = 6; grandTotalCols = 4;
+    } else if (tableFormat === 'CGST_SGST') {
+      colsPerRow = 8; grandTotalCols = 5;
+    } else {
+      colsPerRow = 4; grandTotalCols = 3;
+    }
+
+    const expected = N * colsPerRow + grandTotalCols;
+    Logger.log('   🧮 Token check: expected=' + expected + ' | got=' + tokens.length);
+
+    let rowTokenGroups = [];
+
+    if (tokens.length === expected) {
+      for (let i = 0; i < N; i++) {
+        rowTokenGroups.push(tokens.slice(i * colsPerRow, (i + 1) * colsPerRow));
+      }
+    } else if (tokens.length >= N * colsPerRow) {
+      for (let i = 0; i < N; i++) {
+        rowTokenGroups.push(tokens.slice(i * colsPerRow, (i + 1) * colsPerRow));
+      }
+    } else {
+      const perRow = Math.floor(tokens.length / N);
+      for (let i = 0; i < N; i++) {
+        rowTokenGroups.push(tokens.slice(i * perRow, (i + 1) * perRow));
+      }
+    }
+
+    // ---------- Build rows ----------
+    const availableSacs = allSacsInTable.slice();
+
+    for (let i = 0; i < N; i++) {
+      const it      = descItems[i];
+      const rowToks = rowTokenGroups[i] || [];
+      const rawVals = rowToks.map(t => t.val);
+
+      Logger.log('   📎 Row ' + (i + 1) + ' [' + it.display + '] tokens: [' + rawVals.join(' | ') + ']');
+
+      let sacCode    = '';
+      let taxableRaw = '-';
+      let nonTaxRaw  = '-';
+      let totalRaw   = '-';
+      let rate1Raw   = '';
+      let amt1Raw    = '';
+      let rate2Raw   = '';
+      let amt2Raw    = '';
+
+      if (rowToks.length >= 4) {
+        sacCode    = /^99\d{4}$/.test(rawVals[0]) ? rawVals[0] : '';
+        taxableRaw = rawVals[1] || '-';
+        nonTaxRaw  = rawVals[2] || '-';
+        totalRaw   = rawVals[3] || '-';
+
+        if (tableFormat === 'IGST' && rowToks.length >= 6) {
+          rate1Raw = rawVals[4] || '';
+          amt1Raw  = rawVals[5] || '';
+        } else if (tableFormat === 'CGST_SGST' && rowToks.length >= 8) {
+          rate1Raw = rawVals[4] || '';
+          amt1Raw  = rawVals[5] || '';
+          rate2Raw = rawVals[6] || '';
+          amt2Raw  = rawVals[7] || '';
+        }
+      }
+
+      if (!sacCode) {
+        for (let k = 0; k < rawVals.length; k++) {
+          if (/^99\d{4}$/.test(rawVals[k])) {
+            sacCode = rawVals[k];
+            break;
+          }
+        }
+      }
+
+      const taxableVal = num(taxableRaw);
+      const nonTaxVal  = num(nonTaxRaw);
+
+      let gstAmt  = 0;
+      let gstRate = 0;
+
+      if (it.passThrough) {
+        gstAmt = 0; gstRate = 0; sacCode = '';
+      } else if (tableFormat === 'IGST') {
+        gstAmt  = num(amt1Raw);
+        gstRate = num(String(rate1Raw).replace('%', ''));
+        if (gstAmt === 0 && it.totalInv > 0 && taxableVal > 0) {
+          gstAmt = +(it.totalInv - taxableVal).toFixed(2);
+          if (gstAmt < 0) gstAmt = 0;
+        }
+        if (gstRate === 0 && gstAmt > 0 && taxableVal > 0) {
+          gstRate = Math.round((gstAmt / taxableVal) * 10000) / 100;
+          if (gstRate > 50) gstRate = 0;
+        }
+      } else if (tableFormat === 'CGST_SGST') {
+        const cAmt  = num(amt1Raw);
+        const sAmt  = num(amt2Raw);
+        const cRate = num(String(rate1Raw).replace('%', ''));
+        const sRate = num(String(rate2Raw).replace('%', ''));
+        gstAmt  = +(cAmt + sAmt).toFixed(2);
+        gstRate = +(cRate + sRate).toFixed(2);
+        if (gstAmt === 0 && it.totalInv > 0 && taxableVal > 0) {
+          gstAmt = +(it.totalInv - taxableVal).toFixed(2);
+          if (gstAmt < 0) gstAmt = 0;
+        }
+        if (gstRate === 0 && gstAmt > 0 && taxableVal > 0) {
+          gstRate = Math.round((gstAmt / taxableVal) * 10000) / 100;
+          if (gstRate > 50) gstRate = 0;
+        }
+      } else {
+        gstAmt = 0; gstRate = 0;
+      }
+
+      if (!sacCode && !it.passThrough && availableSacs.length > 0) {
+        sacCode = availableSacs.shift();
+        Logger.log('   🔧 SAC fallback assigned: ' + sacCode + ' → ' + it.display);
+      } else if (sacCode) {
+        const idx = availableSacs.indexOf(sacCode);
+        if (idx !== -1) availableSacs.splice(idx, 1);
+      }
+
+      let isTaxable;
+      if (it.passThrough) isTaxable = false;
+      else if (taxableVal > 0 && nonTaxVal === 0) isTaxable = true;
+      else if (nonTaxVal > 0 && taxableVal === 0) isTaxable = false;
+      else if (gstAmt > 0) isTaxable = true;
+      else isTaxable = false;
+
+      const totalInvOut = it.totalInvRaw || totalRaw;
+
+      const amountExcl = isTaxable
+        ? (taxableVal > 0 ? fmt(taxableVal) : fmt(num(totalInvOut) - gstAmt))
+        : totalInvOut;
+
+      const nonTaxOut = (nonTaxRaw && nonTaxRaw !== '-') ? fmt(nonTaxVal) : '0.00';
+
+      rows.push({
+        description:        it.display,
+        sacCode:            sacCode,
+        taxableNonTaxable:  isTaxable ? 'Taxable' : 'Non-Taxable',
+        amountExcludingGST: amountExcl,
+        nonTaxableValue:    nonTaxOut,
+        gstAmount:          fmt(gstAmt),
+        totalIncludingTax:  totalInvOut,
+        gstRate:            gstRate > 0 ? fmt(gstRate) + '%' : '0.00%'
+      });
+
+      Logger.log('   ▶ ' + it.display +
+        ' | SAC:' + (sacCode || '-') +
+        ' | ' + (isTaxable ? 'Taxable' : 'Non-Taxable') +
+        ' | Excl:' + amountExcl +
+        ' | NonTax:' + nonTaxOut +
+        ' | GST:' + fmt(gstAmt) +
+        ' | Rate:' + (gstRate > 0 ? fmt(gstRate) : '0.00') + '%' +
+        ' | Total:' + totalInvOut);
+    }
+
+    return rows;
+  }
+
+  /* ---------------- EXTRACT (v18) ---------------- */
+  function extract(file) {
+    const tempDoc = aixConvertPdf(file);          // ✅ retry + back-off + OCR
+    try {
+      const fullText = aixWaitForText(tempDoc.id); // ✅ poll for async text
+
+      if (!fullText || !fullText.trim()) {
+        throw new Error('Converted doc contains NO text — PDF is scanned/image-only (over OCR limit) or password-protected');
+      }
+
+      const fileName = file.getName();
+      const r = {};
+
+      r.vendorName = 'AIR INDIA EXPRESS LIMITED';
+
+      r.customerGSTN = rex(fullText, /GSTIN\s+of\s+Customer\s*:?\s*([A-Z0-9]{15})/i);
+
+      (function () {
+        const header = fullText.substring(0, 4000);
+        const found  = [];
+        const reAll  = /(GSTN|GSTIN)\s*:?\s*([A-Z0-9]{15})/gi;
+        let m;
+        while ((m = reAll.exec(header)) !== null) found.push(m[2]);
+        const uniq = [...new Set(found)];
+        r.vendorGSTN = uniq.find(x => x && x !== r.customerGSTN) ||
+                       rex(fullText, /GSTN\s*:?\s*([A-Z0-9]{15})/i)  ||
+                       rex(fullText, /GSTIN\s*:?\s*([A-Z0-9]{15})/i) ||
+                       '';
+      })();
+
+      const noRefText = fullText
+        .replace(/Reference\s+Invoice\s+Number\s*:?\s*[A-Z0-9]+/gi, '')
+        .replace(/Reference\s+Invoice\s+Date\s*:?\s*[\d\-\/]+/gi, '');
+
+      r.billNumber = rex(fullText, /Credit\s+Note\s+Number\s*:?\s*([A-Z0-9]+)/i) ||
+                     rex(noRefText, /Invoice\s+Number\s*:?\s*([A-Z0-9]+)/i);
+
+      r.billDate = rex(fullText, /Reference\s+Invoice\s+Date\s*:?\s*([\d]{1,2}[\-\/][\d]{1,2}[\-\/]\d{4})/i) ||
+                   rex(fullText, /Credit\s+Note\s+Date\s*:?\s*([\d]{1,2}[\-\/][\d]{1,2}[\-\/]\d{4})/i) ||
+                   rex(noRefText, /Invoice\s+Date\s*:?\s*([\d]{1,2}[\-\/][\d]{1,2}[\-\/]\d{4})/i);
+
+      r.placeOfSupply     = placeOfSupply(fullText);
+      r.bookingId         = fileName.split('_')[0] || '';
+      r.invoiceType       = invoiceType(fullText);
+      r.gstinCustomerName = customerName(fullText);
+      r.serviceRows       = parseRows(fullText);
+
+      Logger.log('   ✔ v18 | Type:' + r.invoiceType + ' | PoS:' + r.placeOfSupply +
+                 ' | VendorGSTN:' + r.vendorGSTN +
+                 ' | Bill#:' + r.billNumber + ' | Date:' + r.billDate +
+                 ' | Rows:' + r.serviceRows.length);
+      return r;
+    } finally {
+      try { DriveApp.getFileById(tempDoc.id).setTrashed(true); } catch (e) {}
+    }
+  }
+
+  /* ---------------- MAIN LOOP ---------------- */
+  const startTime = Date.now();
+
+  const folder    = DriveApp.getFolderById(CFG.FOLDER_ID);
+  const ss        = SpreadsheetApp.openById(CFG.SPREADSHEET_ID);
+  const dataSheet = ss.getSheetByName(CFG.DATA_SHEET_NAME);
+  if (!dataSheet) throw new Error('Sheet "' + CFG.DATA_SHEET_NAME + '" not found.');
+
+  let logSheet = ss.getSheetByName(CFG.LOG_SHEET_NAME);
+  if (!logSheet) {
+    logSheet = ss.insertSheet(CFG.LOG_SHEET_NAME);
+    logSheet.appendRow(['File ID', 'File Name', 'Processed On']);
+  }
+
+  const lastRow = logSheet.getLastRow();
+  const logData = lastRow > 1
+    ? logSheet.getRange(2, 1, lastRow - 1, 2).getValues()
+    : [];
+
+  const processedIds   = new Set();
+  const processedNames = new Set();
+
+  logData.forEach(row => {
+    const fileId   = String(row[0]).trim();
+    const fileName = String(row[1]).trim();
+    // ✅ Only ERROR / NO_DATA rows are "not processed".
+    //    DUPLICATE and SKIPPED_PERMANENT rows count as handled.
+    const isFail = fileName.indexOf('ERROR')   !== -1 ||
+                   fileName.indexOf('NO_DATA') !== -1;
+    if (fileId   && !isFail) processedIds.add(fileId);
+    if (fileName && !isFail) processedNames.add(fileName.toLowerCase().trim());
+  });
+
+  Logger.log('📋 Already processed — IDs: ' + processedIds.size +
+             ' | Unique Names: ' + processedNames.size);
+
+  const files = folder.getFilesByType(MimeType.PDF);
+  let s = 0, f = 0, sk = 0;
+
+  while (files.hasNext()) {
+    // ✅ 5-min safety guard — stop BEFORE Apps Script kills the run
+    if (Date.now() - startTime > CFG.MAX_RUNTIME_MS) {
+      Logger.log('⏱ 5-min safety guard hit — stopping this run (run again to continue)');
+      break;
+    }
+
+    const file         = files.next();
+    const fileId       = file.getId();
+    const fileName     = file.getName();
+    const fileNameNorm = fileName.toLowerCase().trim();
+
+    if (processedIds.has(fileId)) {
+      Logger.log('⏭ [ID-DUPLICATE] Skipping: ' + fileName);
+      sk++;
+      continue;
+    }
+    if (processedNames.has(fileNameNorm)) {
+      Logger.log('⏭ [NAME-DUPLICATE] Skipping: ' + fileName);
+      logSheet.appendRow([fileId, 'DUPLICATE: ' + fileName, new Date()]);
+      sk++;
+      continue;
+    }
+
+    // ✅ Give up on files that keep failing (prevents endless NO_DATA rows)
+    const prevFailures = logData.filter(r =>
+      String(r[0]).trim() === fileId &&
+      /(ERROR|NO_DATA)\s*:/.test(String(r[1]))
+    ).length;
+
+    if (prevFailures >= CFG.MAX_ATTEMPTS) {
+      Logger.log('⛔ Giving up after ' + prevFailures + ' failed attempts: ' + fileName);
+      logSheet.appendRow([fileId, 'SKIPPED_PERMANENT: ' + fileName, new Date()]);
+      processedIds.add(fileId);
+      processedNames.add(fileNameNorm);
+      sk++;
+      continue;
+    }
+
+    Logger.log('📄 Processing: ' + fileName);
+
+    try {
+      const data = extract(file);
+      if (!data || data.serviceRows.length === 0) {
+        logSheet.appendRow([fileId, 'NO_DATA: ' + fileName, new Date()]);
+        f++;
+        Utilities.sleep(CFG.FILE_SLEEP_MS);
+        continue;
+      }
+
+      const pdfLink = '=HYPERLINK("' + file.getUrl() + '","' + fileName.replace(/"/g, '""') + '")';
+
+      const out = data.serviceRows.map(svc => [
+        new Date(), svc.taxableNonTaxable, data.vendorName, data.vendorGSTN,
+        data.customerGSTN, data.billNumber, svc.description, svc.amountExcludingGST,
+        svc.nonTaxableValue, svc.gstAmount, svc.totalIncludingTax, data.billDate,
+        svc.sacCode, svc.gstRate, data.placeOfSupply, data.bookingId,
+        data.invoiceType, data.gstinCustomerName, pdfLink
+      ]);
+
+      dataSheet.getRange(dataSheet.getLastRow() + 1, 1, out.length, out[0].length).setValues(out);
+      logSheet.appendRow([fileId, fileName, new Date()]);
+      processedIds.add(fileId);
+      processedNames.add(fileNameNorm);
+      s++;
+      Logger.log('   ✅ ' + out.length + ' rows added for: ' + fileName);
+    } catch (e) {
+      Logger.log('❌ Error: ' + fileName + ' → ' + e.message);
+      try { logSheet.appendRow([fileId, 'ERROR: ' + e.message, new Date()]); } catch (e2) {}
+      f++;
+    }
+
+    Utilities.sleep(CFG.FILE_SLEEP_MS);   // ✅ gentler on Drive quota
+  }
+
+  Logger.log('🏁 Done → ✅ ' + s + ' | ⏭ ' + sk + ' | ❌ ' + f +
+             ' (elapsed ' + ((Date.now() - startTime) / 1000).toFixed(0) + 's)');
+}
+
+
+/* ============ UTILITIES ============ */
+
+function AIX_DEBUG_DUMP() {
+  const folder = DriveApp.getFolderById('PASTE_INVOICE_FOLDER_ID');
+  const files  = folder.getFilesByType(MimeType.PDF);
+  while (files.hasNext()) {
+    const file = files.next();
+    Logger.log('═══ ' + file.getName() + ' ═══');
+    try {
+      const tempDoc = aixConvertPdf(file);
+      try {
+        Logger.log(aixWaitForText(tempDoc.id));
+      } finally {
+        DriveApp.getFileById(tempDoc.id).setTrashed(true);
+      }
+    } catch (e) {
+      Logger.log('❌ ' + e.message);
+    }
+  }
+}
+
+function AIX_CLEAR_LOG() {
+  const ss = SpreadsheetApp.openById('PASTE_INVOICE_TRACKER_SPREADSHEET_ID');
+  const sh = ss.getSheetByName('ProcessedLog2');
+  if (sh && sh.getLastRow() > 1) sh.getRange(2, 1, sh.getLastRow() - 1, 3).clearContent();
+  Logger.log('✅ Cleared');
+}
+
+function AIX_CLEAR_DATA() {
+  const ss = SpreadsheetApp.openById('PASTE_INVOICE_TRACKER_SPREADSHEET_ID');
+  const sh = ss.getSheetByName('Air_Inida_Express');
+  if (sh && sh.getLastRow() > 1) sh.getRange(2, 1, sh.getLastRow() - 1, sh.getLastColumn()).clearContent();
+  Logger.log('✅ Cleared');
+}
