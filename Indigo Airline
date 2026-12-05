@@ -2,8 +2,7 @@
 // MMT Invoice Automation - Indigo parser
 // ----------------------------------------------------------------------------
 // Portfolio copy: the Drive folder ID and spreadsheet ID below are placeholders.
-// Replace them with your own (see SETUP.md) before running. Configuration lives
-// in CONFIG.
+// Replace them with your own
 // ============================================================================
 
 function onOpen() {
